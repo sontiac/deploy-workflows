@@ -59,7 +59,9 @@
 #     app offline
 #   - carry: the plan names it; a live release without the cache deploys; the cache is copied (the
 #     previous release keeps its own); a symbolic link on either side is not followed and a failed
-#     copy is a warning, the release deploys and is healthy without the cache
+#     copy is a warning, the release deploys and is healthy without the cache; on the host: a copy
+#     holding a link, too little free space, the deadline and both failed renames each leave the
+#     build's copy whole and no staged copy
 #   - a static site's deploy and rollback
 #
 # Covers, for an app with "migrations": "offline" (a tiny real prisma app on a
@@ -622,6 +624,34 @@ EOF
   expect_equal "rename check: refuses a mount inside shared/ (an escaped name decoded)" \
     "$(lib_box 'MOUNTINFO=/tmp/mounts-shared; check_renames | grep -c "shared/my disk is a mount point inside /srv/libtest/app-deploy/shared"')" 1
 
+  # ----- carry_caches on the host: limits, and a replace that never deletes the build's copy halfway.
+  # The live release L holds cache/images/a, the candidate N what its build left (cache/images/b). $1 runs
+  # first, with the fake commands of /tmp/carry-bin (when made) first on PATH; prints the log, then N's cache.
+  carry_box() {
+    on_box 'rm -rf /srv/libtest/L /srv/libtest/N && mkdir -p /srv/libtest/L/cache/images /srv/libtest/N/cache/images &&
+      echo live >/srv/libtest/L/cache/images/a && echo build >/srv/libtest/N/cache/images/b'
+    lib_box "NEW_RELEASE=/srv/libtest/N CARRY_PATHS=(cache/images); $1; PATH=/tmp/carry-bin:\$PATH carry_caches /srv/libtest/L;
+      echo \"N: \$(ls -A /srv/libtest/N/cache | paste -sd, -) / \$(ls -A /srv/libtest/N/cache/images 2>/dev/null | paste -sd, -)\""
+    on_box 'rm -rf /tmp/carry-bin'
+  }
+  fake() { printf '#!/bin/bash\n%s\n' "$2" | on_box "mkdir -p /tmp/carry-bin && cat >/tmp/carry-bin/$1 && chmod +x /tmp/carry-bin/$1"; }
+  expect_equal "carry: replaces the build's copy whole, nothing left aside" "$(carry_box : | tail -n 1)" "N: images / a"
+  expect_equal "carry: a copy holding a symbolic link is dropped, the build's copy kept" \
+    "$(carry_box 'ln -s /etc /srv/libtest/L/cache/images/etc' | grep -c -e "holds a symbolic link" -e "^N: images / b$")" 2
+  fake df 'echo "Filesystem 1024-blocks Used Available Capacity Mounted"; echo "x 100 99 1 99% /"'
+  expect_equal "carry: not without room for the copy plus the margin; the build's copy kept" \
+    "$(carry_box : | grep -c -e "WARNING: not carrying cache/images: 0 MiB free" -e "^N: images / b$")" 2
+  fake cp 'exec sleep 5'
+  expect_equal "carry: a copy past the deadline is stopped and dropped, the build's copy kept" \
+    "$(carry_box CARRY_TIMEOUT_SECONDS=1 | grep -c -e "within 1s" -e "^N: images / b$")" 2
+  # mv -T -- <from> <to>: $3 is what moves, $4 where to.
+  fake mv 'case $4 in */.carry-old-*) exit 1 ;; esac; exec /bin/mv "$@"'
+  expect_equal "carry: the build's copy cannot be moved aside: kept, the staged copy dropped" \
+    "$(carry_box : | grep -c -e "could not move the build" -e "^N: images / b$")" 2
+  fake mv 'case $3 in */.carry-t) exit 1 ;; esac; exec /bin/mv "$@"'
+  expect_equal "carry: the live copy cannot be put in place: the build's copy is moved back" \
+    "$(carry_box : | grep -c -e "could not put the live copy" -e "^N: images / b$")" 2
+
   # ----- a good deploy: the old version answers, untouched, until the one restart
   expect_deploy "dry run" 0 --dry-run
   expect_log "dry run: names the live release" "/srv/app -> /srv/app-deploy/releases/"
@@ -769,7 +799,7 @@ EOF2
     mkdir -p "$(readlink /srv/app)/cache/images" && echo img3 >"$(readlink /srv/app)/cache/images/c.webp" &&
     echo CARRY_BLOCKED=1 >>/srv/app-deploy/shared/.env'
   expect_deploy "carry: the copy fails: a warning, deployed and healthy without it" 0
-  expect_log "...warns" "WARNING: could not carry cache/images from the live release"
+  expect_log "...warns" "WARNING: could not prepare /srv/app-deploy/releases/"
   expect_equal "...the app answers, and no temporary copy is left" "$(body) $(on_box 'ls -A "$(readlink /srv/app)" | grep -c "^\.carry-"')" "F s1 0"
   on_box 'sed -i "/CARRY_BLOCKED/d" /srv/app-deploy/shared/.env'
   F=$(git rev-parse HEAD)

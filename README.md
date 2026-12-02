@@ -225,16 +225,25 @@ its first view (1.2-1.3 s instead of 0.5 s). `"carry": [".next/cache/images"]`
 on a process keeps such a cache: after the candidate's build succeeded (and its
 shared links were checked), and before anything migrates or starts, each path
 is **copied** (`cp -a --reflink=auto`) from the live release into the
-candidate, replacing whatever the build left there. A copy, never a move or a
-hard link, so the previous release keeps its own and stays a clean rollback
-target; the preflight's free-space check already counts it, since it measures
-the live release.
+candidate. A copy, never a move or a hard link, so the previous release keeps
+its own and stays a clean rollback target. Per path:
 
-It is only a cache, so carrying never fails a release: a path the live release
-does not have is skipped; a path that is, or is reached through, a symbolic link
-in either release is not carried (nothing is copied out of the live release or
-into a place outside the candidate); a copy that fails is removed. Each is a
-`WARNING` in the log, and the release goes on without that cache. The setup
+1. The path must not be, or be reached through, a symbolic link in either
+   release (nothing is read from outside the live release or written outside
+   the candidate). A path the live release does not have is skipped.
+2. Its size (`du`) is measured; it is carried only if the candidate's file
+   system has more free space than that plus the preflight's 2 GiB margin.
+3. It is copied next to its place in the candidate. Measuring and copying share
+   a deadline of 120 seconds (`CARRY_TIMEOUT_SECONDS` in `node-app.sh`); a copy
+   that runs past it is stopped and removed.
+4. A copy that holds a symbolic link (or cannot be searched for one) is removed.
+5. What the build left at the path is renamed aside whole, the copy renamed into
+   place, then the build's version deleted. If the first rename fails the
+   build's version stays as it was; if the second fails it is renamed back.
+
+It is only a cache, so carrying never fails a release: each refusal or failure
+above is a `WARNING` in the log, removes the staged copy, keeps the build's own
+version, and the release goes on without the live cache. The setup
 (`--setup-releases`) carries nothing; the first deploy after it does.
 `deploy.json` is refused when a carry path is absolute, has `.`, `..` or empty
 segments, is, holds or lies inside a shared path, or overlaps another carry

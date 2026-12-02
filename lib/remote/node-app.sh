@@ -45,6 +45,7 @@ SETUP_MARKER="$APP_HOME/setup-switching"
 BUILD_SHARED="$APP_HOME/build-shared" # what a setup's build reads instead of the shared paths (copies of the files)
 NEW_RELEASE="$RELEASES_DIR/$RUN_ID"               # the release this run builds
 SPACE_MARGIN_KB=$((2 * 1024 * 1024))              # free space kept beyond the size of a release
+CARRY_TIMEOUT_SECONDS=120                          # the most a carried cache may delay a release (measure and copy)
 
 # Prints the live release (the target of the <app> link); fails unless the
 # link exists and points at a directory directly inside $RELEASES_DIR.
@@ -151,11 +152,12 @@ no_link_below() {
 
 # Copies each CARRY_PATHS path of the live release $1 into the candidate, replacing what the build left
 # there: a cache (Next.js's optimized images) that would otherwise start empty with every release. A
-# copy, never a move nor a hard link, so the live release stays intact as the rollback target; the
-# preflight's free space counts it, since it measures the live release. Never through a symbolic link,
-# on either side. It is only a cache: whatever goes wrong is a warning and the release goes on without it.
+# copy, never a move nor a hard link, so the live release stays intact as the rollback target. Never
+# through a symbolic link, on either side, and no symbolic link in what is copied. The measure and the
+# copy of each path share one deadline. It is only a cache: whatever goes wrong is a warning, nothing
+# of the build's own copy is lost, and the release goes on without the live cache.
 carry_caches() {
-  local live=$1 path dst tmp
+  local live=$1 path dst tmp old size free deadline left links
   for path in "${CARRY_PATHS[@]}"; do
     dst="$NEW_RELEASE/$path"
     if ! no_link_below "$live" "$path" || ! no_link_below "$NEW_RELEASE" "$path"; then
@@ -166,14 +168,48 @@ carry_caches() {
       log "carry: the live release has no $path; nothing to carry"
       continue
     fi
-    tmp="$(dirname -- "$dst")/.carry-$RUN_ID"
-    if mkdir -p -- "$(dirname -- "$dst")" && rm -rf -- "$tmp" && cp -a --reflink=auto -- "$live/$path" "$tmp" &&
-      rm -rf -- "$dst" && mv -T -- "$tmp" "$dst"; then
-      log "carried $path from the live release ($(du -sh -- "$dst" | cut -f1))"
-    else
-      rm -rf -- "$tmp"
-      log "WARNING: could not carry $path from the live release (see above); the new release starts without it"
+    tmp="$(dirname -- "$dst")/.carry-$RUN_ID" old="$(dirname -- "$dst")/.carry-old-$RUN_ID"
+    deadline=$((SECONDS + CARRY_TIMEOUT_SECONDS))
+    if ! mkdir -p -- "$(dirname -- "$dst")" || ! rm -rf -- "$tmp" "$old"; then
+      log "WARNING: could not prepare $(dirname -- "$dst") for $path (see above); the new release starts without the live copy"
+      continue
     fi
+    if ! size=$(timeout "$CARRY_TIMEOUT_SECONDS" du -sk -- "$live/$path" | cut -f1) || [ -z "$size" ] ||
+      ! free=$(df -Pk -- "$(dirname -- "$dst")" | awk 'NR == 2 { print $4 }') || [ -z "$free" ]; then
+      log "WARNING: could not measure $path or the free space for it in time; not carried"
+      continue
+    fi
+    if [ "$free" -le $((size + SPACE_MARGIN_KB)) ]; then
+      log "WARNING: not carrying $path: $((free / 1024)) MiB free, it needs $((size / 1024)) MiB plus $((SPACE_MARGIN_KB / 1024)) MiB"
+      continue
+    fi
+    left=$((deadline - SECONDS))
+    if [ "$left" -le 0 ] || ! timeout "$left" cp -a --reflink=auto -- "$live/$path" "$tmp"; then
+      rm -rf -- "$tmp"
+      log "WARNING: could not copy $path from the live release within ${CARRY_TIMEOUT_SECONDS}s (see above); not carried"
+      continue
+    fi
+    if ! links=$(find "$tmp" -type l -print -quit) || [ -n "$links" ]; then
+      rm -rf -- "$tmp"
+      log "WARNING: not carrying $path: the live copy holds a symbolic link (or could not be searched)"
+      continue
+    fi
+    # Replace without a partial delete: the build's copy goes aside whole, and comes back if the swap fails.
+    if [ -e "$dst" ] && ! mv -T -- "$dst" "$old"; then
+      rm -rf -- "$tmp"
+      log "WARNING: could not move the build's $path aside; it is kept and the live copy is not carried"
+      continue
+    fi
+    if ! mv -T -- "$tmp" "$dst"; then
+      rm -rf -- "$tmp"
+      if [ -e "$old" ] && ! mv -T -- "$old" "$dst"; then
+        log "WARNING: could not put the build's $path back; the new release starts without it"
+      fi
+      log "WARNING: could not put the live copy of $path in place; not carried"
+      continue
+    fi
+    rm -rf -- "$old" || log "WARNING: could not remove $old"
+    log "carried $path from the live release ($((size / 1024)) MiB)"
   done
   return 0
 }
