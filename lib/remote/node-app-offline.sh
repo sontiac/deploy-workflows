@@ -595,7 +595,7 @@ offline_release() {
   offline_preflight || { refuse "offline migrations cannot be run safely here (see the preflight above)"; return; }
 
   # No migrations yet; the database is not touched and the app is not stopped.
-  build_candidate || { abandon_release "$prev" "building the new release failed" build-failed; return; }
+  build_candidate "$prev_release" || { abandon_release "$prev" "building the new release failed" build-failed; return; }
 
   if migrations_pending; then
     offline_window "$prev" "$prev_release"

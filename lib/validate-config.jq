@@ -24,7 +24,7 @@ def check_process($i):
   if type != "object" then "processes[\($i)]: must be an object"
   else
     (
-      unknown_keys(["pm2_name", "port", "working_dir", "build_cmd", "prisma_schema_dir", "migrations"]),
+      unknown_keys(["pm2_name", "port", "working_dir", "build_cmd", "prisma_schema_dir", "migrations", "carry"]),
       check(.pm2_name | nonempty_string; "pm2_name: required; the pm2 process name"),
       check(.port | type == "number" and . == floor and . > 0 and . < 65536; "port: required; the port the process listens on"),
       check(.working_dir | relative_path; "working_dir: required; a path relative to the repo root (\".\" for the root)"),
@@ -34,7 +34,9 @@ def check_process($i):
       check((has("migrations") | not) or (.migrations | IN("online", "offline"));
         "migrations: \"online\" (the default) or \"offline\""),
       check((.migrations // "online") != "offline" or has("prisma_schema_dir");
-        "migrations: \"offline\" needs prisma_schema_dir (it is the prisma migrations that run in the pause)")
+        "migrations: \"offline\" needs prisma_schema_dir (it is the prisma migrations that run in the pause)"),
+      check((has("carry") | not) or (.carry | type == "array" and all(.[]; plain_relative_path));
+        "carry: paths relative to working_dir, without \".\", \"..\" or empty segments, e.g. [\".next/cache/images\"]")
     ) | "processes[\($i)]: \(.)"
   end;
 
@@ -68,6 +70,21 @@ def check_shared:
       "shared: a path inside another shared path; list the outer one only")
   end;
 
+# Caches each release copies from the live one before it starts (processes[].carry), relative to the
+# repository root. Only checked once each is a valid path; bin/deploy computes the same list.
+def carry_paths: [.processes[] | objects | .working_dir as $w | (.carry // [])[] | "\($w)/\(.)" | normalized];
+def overlap($a; $b): $a == $b or ($a | startswith($b + "/")) or ($b | startswith($a + "/"));
+
+def check_carry:
+  if [.processes[] | objects | select(has("carry")) | (.working_dir | relative_path) and (.carry | type == "array" and all(.[]; plain_relative_path))] | all then
+    carry_paths as $carry
+    | ([.shared | arrays | .[] | strings] as $shared
+       | $carry[] | . as $c | $shared[] | select(overlap($c; .))
+       | "processes: carry \"\($c)\" overlaps the shared path \"\(.)\"; a shared path is linked into every release already"),
+      check([range($carry | length) as $i | range($i + 1; $carry | length) as $j | overlap($carry[$i]; $carry[$j])] | any | not;
+        "processes: two carry paths are the same or one is inside the other")
+  else empty end;
+
 def check_node_app:
   unknown_keys(common_keys + ["processes", "shared"]),
   check_shared,
@@ -76,7 +93,8 @@ def check_node_app:
      (.processes | to_entries[] | .key as $i | .value | check_process($i)),
      check(.processes | (map(objects | .pm2_name) | unique | length) == (map(objects) | length);
        "processes: pm2_name values must be unique"),
-     check_offline_processes
+     check_offline_processes,
+     check_carry
    else empty end);
 
 def check_static_site:

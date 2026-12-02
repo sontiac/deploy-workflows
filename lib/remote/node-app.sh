@@ -28,6 +28,8 @@
 #   LEAVE_BEHIND   setup only: paths outside git, not shared, that the owner confirmed stay in the old checkout
 #   PROC_NAMES PROC_PORTS PROC_DIRS PROC_BUILDS PROC_PRISMA (parallel arrays, one entry per process)
 #   SHARED_PATHS   the shared paths, relative to the repository root
+#   CARRY_PATHS    caches each deploy copies from the live release into the new one (processes[].carry),
+#                  relative to the repository root
 # Only for an app with an offline-migrations process, together with node-app-offline.sh:
 #   OFFLINE_SCHEMA_DIR
 
@@ -123,13 +125,57 @@ create_release() {
 }
 
 # The candidate of a deploy, built against $BUILD_SHARED (copies of the shared files, nothing of the
-# shared directories), then linked to shared/ and verified before anything else runs in it.
+# shared directories), then linked to shared/ and verified before anything else runs in it. Then it
+# gets the caches of the live release $1.
 build_candidate() {
   local rc=0
   prepare_build_copies "$SHARED_DIR" && create_release "$BUILD_SHARED" &&
     point_candidate_at_shared && check_candidate_links || rc=1
   rm -rf -- "$BUILD_SHARED"
+  [ "$rc" -ne 0 ] || carry_caches "$1"
   return "$rc"
+}
+
+# Succeeds unless a component of the relative path $2 below the directory $1 is a symbolic link
+# (components that do not exist are not links).
+no_link_below() {
+  local at=$1 part
+  local -a parts
+  IFS=/ read -ra parts <<<"$2"
+  for part in "${parts[@]}"; do
+    at="$at/$part"
+    [ ! -L "$at" ] || return 1
+    [ -e "$at" ] || return 0
+  done
+}
+
+# Copies each CARRY_PATHS path of the live release $1 into the candidate, replacing what the build left
+# there: a cache (Next.js's optimized images) that would otherwise start empty with every release. A
+# copy, never a move nor a hard link, so the live release stays intact as the rollback target; the
+# preflight's free space counts it, since it measures the live release. Never through a symbolic link,
+# on either side. It is only a cache: whatever goes wrong is a warning and the release goes on without it.
+carry_caches() {
+  local live=$1 path dst tmp
+  for path in "${CARRY_PATHS[@]}"; do
+    dst="$NEW_RELEASE/$path"
+    if ! no_link_below "$live" "$path" || ! no_link_below "$NEW_RELEASE" "$path"; then
+      log "WARNING: not carrying $path: it is, or is reached through, a symbolic link in the live or the new release"
+      continue
+    fi
+    if [ ! -e "$live/$path" ]; then
+      log "carry: the live release has no $path; nothing to carry"
+      continue
+    fi
+    tmp="$(dirname -- "$dst")/.carry-$RUN_ID"
+    if mkdir -p -- "$(dirname -- "$dst")" && rm -rf -- "$tmp" && cp -a --reflink=auto -- "$live/$path" "$tmp" &&
+      rm -rf -- "$dst" && mv -T -- "$tmp" "$dst"; then
+      log "carried $path from the live release ($(du -sh -- "$dst" | cut -f1))"
+    else
+      rm -rf -- "$tmp"
+      log "WARNING: could not carry $path from the live release (see above); the new release starts without it"
+    fi
+  done
+  return 0
 }
 
 # Online migrations of the new release, once per prisma_schema_dir, after every process built: the
@@ -393,7 +439,7 @@ job_main() {
     return
   fi
 
-  build_candidate || { abandon_release "$prev" "building the new release failed" build-failed; return; }
+  build_candidate "$prev_release" || { abandon_release "$prev" "building the new release failed" build-failed; return; }
   run_online_migrations || { abandon_release "$prev" "a migration failed; the database may be partly migrated" migration-failed; return; }
   switch_and_check "$prev" "$prev_release"
 }

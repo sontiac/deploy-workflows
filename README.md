@@ -129,6 +129,7 @@ unknown keys are rejected.
 | `processes[].build_cmd` | Shell command run there after `npm ci`. |
 | `processes[].prisma_schema_dir` | Optional. Where to run `npx prisma migrate deploy`; leave it out when there is no prisma. |
 | `processes[].migrations` | Optional, `"online"` (default) or `"offline"`. `"offline"` needs `prisma_schema_dir`, with `<prisma_schema_dir>/.env` in `shared`, and releases with a short pause and a database backup; see [Offline migrations](#offline-migrations). |
+| `processes[].carry` | Optional. Caches to keep across releases, relative to `working_dir`, e.g. `[".next/cache/images"]`; see [Carried caches](#carried-caches). |
 
 ### static-site (Vite or other pre-built files served by Caddy `file_server`)
 
@@ -193,7 +194,8 @@ in it depends on the link.
    still be the one the build got (a build that replaced it with a file or
    another link fails the release, which never starts); it is then pointed at
    `shared/`, and every shared path of the candidate is checked to be exactly
-   its link to `shared/`. Once every process
+   its link to `shared/`. Then the [carried caches](#carried-caches), if any,
+   are copied from the live release. Once every process
    built: `prisma migrate deploy` (online migrations), once per
    `prisma_schema_dir`, so the database only changes for a release that is
    ready. The live version keeps serving, untouched. A failure here removes the
@@ -213,6 +215,35 @@ The previous release stays on disk until a newer release is live and healthy. Wh
 builds, three releases can exist. To go back to
 it by hand: `ln -s <release> <remote_path>.tmp && mv -T <remote_path>.tmp
 <remote_path> && pm2 restart <process>`.
+
+### Carried caches
+
+A release starts from a clean checkout, so whatever the app caches inside it
+starts empty with every deploy. Next.js keeps its optimized images in
+`.next/cache/images`: with an empty cache every image is optimized again on
+its first view (1.2-1.3 s instead of 0.5 s). `"carry": [".next/cache/images"]`
+on a process keeps such a cache: after the candidate's build succeeded (and its
+shared links were checked), and before anything migrates or starts, each path
+is **copied** (`cp -a --reflink=auto`) from the live release into the
+candidate, replacing whatever the build left there. A copy, never a move or a
+hard link, so the previous release keeps its own and stays a clean rollback
+target; the preflight's free-space check already counts it, since it measures
+the live release.
+
+It is only a cache, so carrying never fails a release: a path the live release
+does not have is skipped; a path that is, or is reached through, a symbolic link
+in either release is not carried (nothing is copied out of the live release or
+into a place outside the candidate); a copy that fails is removed. Each is a
+`WARNING` in the log, and the release goes on without that cache. The setup
+(`--setup-releases`) carries nothing; the first deploy after it does.
+`deploy.json` is refused when a carry path is absolute, has `.`, `..` or empty
+segments, is, holds or lies inside a shared path, or overlaps another carry
+path (all compared from the repository root).
+
+The live app may write to its cache while it is copied. A file removed during
+the copy makes `cp` fail, so that cache is not carried this time; a file
+written during the copy may be carried half written, and served as is until
+its cache entry expires.
 
 ### pm2 must run each process from `remote_path`
 
@@ -524,8 +555,8 @@ records the failed run as `restore-failed`; the recovery's exit code lands in
 - `bin/deploy`: the command (bash, also runs on macOS's bash 3.2).
 - `lib/validate-config.jq`: the `deploy.json` checks.
 - `lib/remote/`: the job that runs on the VPS; `common.sh` plus one file per type. `node-app.sh` holds the release layout and `--setup-releases`; `node-app-offline.sh` is appended after it only for apps with an offline process.
-- `test/unit.sh`: unit tests of remote job functions that need no host (online migrations once per directory, the checkout inventory failing closed, run retention failing closed, a setup that cannot retire its marker). Run it as a user other than root. Needs bash 4.4+ (Homebrew bash on macOS).
-- `test/e2e.sh`: end-to-end test against a Docker container standing in for the VPS (the setup, its undo and its interruptions, the old version answering during a whole build, the switch, failed build, failed health check and rollback without a rebuild, retention, refusals, lock, static site, and the offline-migrations scenarios against a real PostgreSQL 16 and Prisma). Run it after changing the tool; it never touches the real VPS. `E2E_SCENARIOS=legacy|offline` runs one half. The header of the file says what it does and does not cover.
+- `test/unit.sh`: unit tests of remote job functions that need no host (online migrations once per directory, the checkout inventory failing closed, the validation of `carry`, run retention failing closed, a setup that cannot retire its marker). Run it as a user other than root. Needs bash 4.4+ (Homebrew bash on macOS).
+- `test/e2e.sh`: end-to-end test against a Docker container standing in for the VPS (the setup, its undo and its interruptions, the old version answering during a whole build, the switch, failed build, failed health check and rollback without a rebuild, carried caches, retention, refusals, lock, static site, and the offline-migrations scenarios against a real PostgreSQL 16 and Prisma). Run it after changing the tool; it never touches the real VPS. `E2E_SCENARIOS=legacy|offline` runs one half. The header of the file says what it does and does not cover.
 
 The reusable GitHub Actions workflows this repository used to hold
 (`node-app.yml`, `static-site.yml`) were removed on Nov 9, 2026; they are in

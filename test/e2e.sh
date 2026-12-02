@@ -57,6 +57,9 @@
 #     lock, unpushed commits, an invalid deploy.json
 #   - an OFFLINE_SCHEMA_DIR in the remote environment does not turn an online
 #     app offline
+#   - carry: the plan names it; a live release without the cache deploys; the cache is copied (the
+#     previous release keeps its own); a symbolic link on either side is not followed and a failed
+#     copy is a warning, the release deploys and is healthy without the cache
 #   - a static site's deploy and rollback
 #
 # Covers, for an app with "migrations": "offline" (a tiny real prisma app on a
@@ -728,6 +731,48 @@ EOF
   expect_equal "...what the build wrote is not in shared/, the copies are gone, the release links to shared/" \
     "$(on_box 'grep -c WRITTEN_BY_BUILD /srv/app-deploy/shared/.env; grep -c "written by the build" /srv/app-deploy/shared/data/notes.txt; test -e /srv/app-deploy/build-shared && echo copies; readlink "$(readlink /srv/app)/.env"' | paste -sd' ' -)" "0 0 /srv/app-deploy/shared/.env"
   on_box 'sed -i "/HOSTILE_BUILD/d" /srv/app-deploy/shared/.env'
+
+  # ----- carry: a cache copied from the live release into the new one after its build
+  jq '.processes[0].carry = ["cache/images"]' deploy.json >deploy.tmp && mv deploy.tmp deploy.json
+  echo cache >>.gitignore
+  # test double: a build that puts something of its own where the carried cache goes, when .env asks for it
+  cat >>build.js <<'EOF2'
+if (env.includes("CARRY_ESCAPE")) fs.symlinkSync("/tmp/build-target", "cache");
+if (env.includes("CARRY_BLOCKED")) fs.writeFileSync("cache", "a file where the cache's directory goes\n");
+EOF2
+  commit_and_push "H: carries cache/images"
+  expect_deploy "carry: dry run" 0 --dry-run
+  expect_log "...the plan names it" "Carried      cache/images"
+  expect_deploy "carry: the live release has no cache yet: deployed" 0
+  expect_log "...says there is nothing to carry" "the live release has no cache/images; nothing to carry"
+  on_box 'mkdir -p "$(readlink /srv/app)/cache/images/k1" && echo img >"$(readlink /srv/app)/cache/images/k1/a.webp"'
+  local carried_from
+  carried_from=$(on_box 'readlink /srv/app')
+  expect_deploy "carry: deploy with a cache in the live release" 0
+  expect_log "...says so" "carried cache/images from the live release"
+  expect_equal "...the new release has the cache" "$(on_box 'cat "$(readlink /srv/app)/cache/images/k1/a.webp"')" img
+  expect_equal "...copied: the previous release keeps its own (another inode)" \
+    "$(on_box "cat $carried_from/cache/images/k1/a.webp; test \$(stat -c %i $carried_from/cache/images/k1/a.webp) != \$(stat -c %i \"\$(readlink /srv/app)/cache/images/k1/a.webp\") && echo copy" | paste -sd' ' -)" "img copy"
+  # Never through a symbolic link: not out of the live release, not into somewhere the build pointed at.
+  on_box 'live=$(readlink /srv/app) && mkdir -p /tmp/outside-cache && echo outside >/tmp/outside-cache/x &&
+    rm -rf "$live/cache/images" && ln -s /tmp/outside-cache "$live/cache/images"'
+  expect_deploy "carry: the live cache is a symbolic link: deployed without it" 0
+  expect_log "...warns" "WARNING: not carrying cache/images"
+  expect_equal "...nothing followed the link" "$(on_box 'test -e "$(readlink /srv/app)/cache/images" && echo carried || echo none')" none
+  on_box 'mkdir -p "$(readlink /srv/app)/cache/images" && echo img2 >"$(readlink /srv/app)/cache/images/b.webp" &&
+    mkdir -p /tmp/build-target && echo CARRY_ESCAPE=1 >>/srv/app-deploy/shared/.env'
+  expect_deploy "carry: the build made the cache's directory a symbolic link: deployed without it" 0
+  expect_log "...warns" "WARNING: not carrying cache/images"
+  expect_equal "...nothing was written where the link leads" "$(on_box 'ls -A /tmp/build-target | wc -l' | tr -d ' ')" 0
+  # The live release is now the one whose build made cache a link: a real cache directory in its place.
+  on_box 'sed -i "/CARRY_ESCAPE/d" /srv/app-deploy/shared/.env && rm -rf /tmp/build-target && rm "$(readlink /srv/app)/cache" &&
+    mkdir -p "$(readlink /srv/app)/cache/images" && echo img3 >"$(readlink /srv/app)/cache/images/c.webp" &&
+    echo CARRY_BLOCKED=1 >>/srv/app-deploy/shared/.env'
+  expect_deploy "carry: the copy fails: a warning, deployed and healthy without it" 0
+  expect_log "...warns" "WARNING: could not carry cache/images from the live release"
+  expect_equal "...the app answers, and no temporary copy is left" "$(body) $(on_box 'ls -A "$(readlink /srv/app)" | grep -c "^\.carry-"')" "F s1 0"
+  on_box 'sed -i "/CARRY_BLOCKED/d" /srv/app-deploy/shared/.env'
+  F=$(git rev-parse HEAD)
 
   echo G >version.txt && commit_and_push "G"
   docker exec -d -w /root "$CONTAINER" bash -c 'mkdir -p ~/.deploy/locks && flock ~/.deploy/locks/e2e-app.lock sleep 15'

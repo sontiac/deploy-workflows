@@ -109,6 +109,10 @@ compose_job() {
     for ((i = 0; i < SHARED_COUNT; i++)); do
       printf 'SHARED_PATHS+=(%q)\n' "$(cfg ".shared[$i]")"
     done
+    printf 'CARRY_PATHS=()\n'
+    for ((i = 0; i < CARRY_COUNT; i++)); do
+      printf 'CARRY_PATHS+=(%q)\n' "$(cfg "$CARRY_JQ | .[$i]")"
+    done
     printf 'PROC_NAMES=() PROC_PORTS=() PROC_DIRS=() PROC_BUILDS=() PROC_PRISMA=()\n'
     for ((i = 0; i < PROC_COUNT; i++)); do
       p=".processes[$i]"
@@ -284,7 +288,7 @@ run_undo() {
     heading "Dry run: nothing was changed."
     exit "$EXIT_OK"
   fi
-  MODE=undo SHA=- PROD=- HEALTH_URL="" SHARED_COUNT=0 PROC_COUNT=0 OFFLINE_SCHEMA_DIR="" LEAVE_BEHIND=()
+  MODE=undo SHA=- PROD=- HEALTH_URL="" SHARED_COUNT=0 CARRY_COUNT=0 PROC_COUNT=0 OFFLINE_SCHEMA_DIR="" LEAVE_BEHIND=()
   RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$NAME-undo-$$"
   RUN_DIR_REMOTE=".deploy/runs/$RUN_ID"
   run_remote_job
@@ -354,6 +358,9 @@ if [ "$TYPE" = node-app ]; then
   OFFLINE_SCHEMA_DIR=$(cfg '[.processes[] | select(.migrations == "offline") | .prisma_schema_dir] | first // ""')
   SHARED_COUNT=$(cfg '.shared | length')
   SHARED_LIST=$(cfg '.shared | join(" ")')
+  # Each process's carry paths, relative to the repository root (validate-config.jq checks them the same way).
+  CARRY_JQ='[.processes[] | .working_dir as $w | (.carry // [])[] | "\($w)/\(.)" | split("/") | map(select(. != "" and . != ".")) | join("/")]'
+  CARRY_COUNT=$(cfg "$CARRY_JQ | length")
   # Where the releases live on the host, next to remote_path (lib/remote/node-app.sh has the layout).
   APP_HOME="$REMOTE_PATH-deploy"
 else
@@ -497,6 +504,7 @@ plan_deploy() {
       field "Layout" "$REMOTE_PATH -> $LAYOUT"
     fi
     field "Shared" "${SHARED_LIST:-none} (in $APP_HOME/shared, linked into every release)"
+    [ "$CARRY_COUNT" -eq 0 ] || field "Carried" "$(cfg "$CARRY_JQ | join(\" \")") (copied from the live release into the new one after its build; a cache)"
     say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock, detached from this terminal:"
     say "    1. preflight; refuses, changing nothing, unless no offline recovery is open, $REMOTE_PATH links to a release,"
     say "       every shared path is in place and still linked, pm2 restarts every process from $REMOTE_PATH, and there"

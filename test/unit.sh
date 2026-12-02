@@ -7,7 +7,8 @@
 # ends another's after a space; the inventory of the checkout fails (and is not empty) when git
 # status fails; old run directories are kept while an open recovery names them, and none is
 # deleted when a recovery marker cannot be read or state/ cannot be listed; a setup whose marker
-# cannot be retired reports no success and gives no advice to delete the old checkout.
+# cannot be retired reports no success and gives no advice to delete the old checkout; deploy.json's
+# carry paths are validated (the copy itself is covered by test/e2e.sh: it needs GNU cp and mv).
 
 set -uo pipefail
 
@@ -23,7 +24,7 @@ expect_equal() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1: expected '$3
 # The parameters the generated job header would set.
 DEPLOY_HOME="$WORK/home/.deploy" RUN_ID=unit-run RUN_DIR="$DEPLOY_HOME/runs/unit-run" NAME=unit-app SHA=0000000
 EXPECTED_PREV=0000000 HEALTH_URL=http://127.0.0.1:1/ REMOTE_PATH="$WORK/app" DEPLOYED_BY=unit MODE=deploy
-LEAVE_BEHIND=() SHARED_PATHS=() PROC_NAMES=() PROC_PORTS=() PROC_DIRS=() PROC_BUILDS=() PROC_PRISMA=() OFFLINE_SCHEMA_DIR=""
+LEAVE_BEHIND=() SHARED_PATHS=() CARRY_PATHS=() PROC_NAMES=() PROC_PORTS=() PROC_DIRS=() PROC_BUILDS=() PROC_PRISMA=() OFFLINE_SCHEMA_DIR=""
 # shellcheck source=../lib/remote/common.sh
 source "$ROOT/lib/remote/common.sh"
 # shellcheck source=../lib/remote/node-app.sh
@@ -76,6 +77,23 @@ rc=$?
 expect_equal "setup end: a marker that cannot be retired is not success" "$rc" "$EXIT_ROLLBACK_FAILED"
 expect_equal "setup end: ...and no advice to delete the old checkout" "$(grep -c "rm -rf $LEGACY_CHECKOUT" <<<"$out")" 0
 expect_equal "setup end: ...says the marker stays" "$(grep -c "SET UP, BUT NOT FINISHED" <<<"$out")" 1
+
+# ----- deploy.json: processes[].carry
+carry_problems() { # the validation errors of a node-app whose first process carries $1 (in working_dir $2, default ".")
+  jq -n --argjson carry "$1" --arg dir "${2:-.}" '{name: "a", type: "node-app", host: "h", remote_path: "/srv/a",
+    health_url: "http://x/", audit_fail_on: "never", shared: [".env", "data"],
+    processes: [{pm2_name: "w", port: 1, working_dir: $dir, build_cmd: "b", carry: $carry},
+                {pm2_name: "v", port: 2, working_dir: "api", build_cmd: "b", carry: ["cache"]}]}' |
+    jq -r -f "$ROOT/lib/validate-config.jq" | paste -sd'|' -
+}
+expect_equal "carry: a path below working_dir is valid" "$(carry_problems '[".next/cache/images"]')" ""
+expect_equal "carry: an absolute path, \"..\", \".\" or a non-array is refused" \
+  "$(for c in '["/abs"]' '["a/../b"]' '["./a"]' '"a"'; do carry_problems "$c" | grep -c 'carry: paths relative to working_dir'; done | paste -sd' ' -)" "1 1 1 1"
+expect_equal "carry: a shared path or one inside it is refused, a path that only starts with its name is not" \
+  "$(for c in '[".env"]' '["data/cache"]' '["database"]'; do carry_problems "$c" | grep -c 'overlaps the shared path'; done | paste -sd' ' -)" "1 1 0"
+expect_equal "carry: overlap is judged from the repository root" "$(carry_problems '["cache"]' data | grep -c 'overlaps the shared path "data"')" 1
+expect_equal "carry: two processes carrying the same path, or one inside the other, is refused" \
+  "$(carry_problems '["cache/x"]' api | grep -c 'two carry paths')" 1
 
 printf '\n'
 if [ "$FAILURES" -eq 0 ]; then echo "unit: all passed"; else echo "unit: $FAILURES failure(s)"; exit 1; fi
