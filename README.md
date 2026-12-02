@@ -39,8 +39,8 @@ What happens:
    `~/.deploy/locks/<name>.lock` so two deploys of one app can never overlap:
    - **node-app:** check production is still on the commit the plan saw,
      then build the commit as a new [release](#releases) in its own
-     directory (`npm ci`, `prisma migrate deploy` if configured, the build,
-     per process) while the live version keeps serving, untouched. Then the
+     directory (`npm ci` and the build per process, then `prisma migrate
+     deploy` if configured) while the live version keeps serving, untouched. Then the
      switch: point `remote_path` at the new release (one rename), `pm2
      restart --update-env` every process, `pm2 save`. With `"migrations":
      "offline"` the order is different, see [Offline migrations](#offline-migrations).
@@ -54,7 +54,10 @@ What happens:
    `remote_path` back at the previous release, which is still built, and
    restarts it; nothing is rebuilt (migrations are not reverted, unless the
    app uses offline migrations, which restore a database backup first). A
-   failed build touches nothing: the new release is removed. static-site
+   failed build or migration never stops or restarts anything: the new
+   release is removed and the live version is health-checked (exit 20 when
+   healthy, 30 when not, since a migration may have changed the database
+   under it). static-site
    restores the previous files.
 
 Ctrl-C, a sleeping laptop or a dropped connection only detaches your
@@ -70,7 +73,7 @@ exit code in `~/.deploy/runs/<run-id>/` on the VPS (kept 30 days), and
 | 1 | refused on the Mac (unpushed commits, bad config, failed security check, failed static build); nothing changed |
 | 10 | refused on the VPS (production moved since the plan, fetch failed, ...); nothing changed |
 | 11 | another deploy of this app is running; nothing changed |
-| 20 | the deploy failed and production is on the previous version: a failed build changed nothing, a failure after the switch was rolled back and the previous version is healthy (offline migrations: the database was restored too). `--setup-releases`: the setup failed and the plain checkout serves as before |
+| 20 | the deploy failed and production is on the previous version: after a failed build or migration the live version (never restarted) passed its health check; a failure after the switch was rolled back and the previous version is healthy (offline migrations: the database was restored too). `--setup-releases`: the setup failed and the plain checkout serves as before |
 | 30 | the deploy failed **and** the rollback failed; production may be down. With offline migrations also: the database restore failed and nothing was started on purpose (see "When the restore fails") |
 | 40 | lost the connection (or Ctrl-C); the deploy keeps running on the VPS |
 | 99 | the remote job ended unexpectedly; read its log |
@@ -172,24 +175,32 @@ in it depends on the link.
 
 ### A deploy
 
-1. **Preflight**, changing nothing: `remote_path` is a link to a release;
-   every shared path exists in `shared/` and is still a link in the live
-   release; pm2 restarts every process from `remote_path` (below); free space
-   for one more release the size of the live one, plus 2 GiB.
-2. Remove every release but the live one; `git worktree add` the commit as
-   `releases/<run id>`, link the shared paths into it, then per process `npm
-   ci`, `prisma migrate deploy` (online migrations) and the build. The live
-   version is not touched. A failure here removes the new release and ends
-   with exit 20; nothing else changed and nothing was restarted.
+1. **Preflight**, changing nothing: no offline release is waiting for its
+   recovery (`~/.deploy/state/<name>.recovery`; this holds for every release,
+   offline or not, so none can remove the release a recovery goes back to); no
+   setup was interrupted during its switch; `remote_path` is a link to a
+   release; every shared path exists in `shared/` and is still a link in the
+   live release; pm2 restarts every process from `remote_path` (below); free
+   space for one more release the size of the live one, plus 2 GiB.
+2. `git worktree add` the commit as `releases/<run id>`, link the shared paths
+   into it, then per process `npm ci` and the build. Once every process
+   built: `prisma migrate deploy` (online migrations), once per
+   `prisma_schema_dir`, so the database only changes for a release that is
+   ready. The live version keeps serving, untouched. A failure here removes the
+   new release, then health-checks the live version: exit 20 when it is
+   healthy, 30 when not (a failed migration may have changed the database
+   under it).
 3. **The switch:** a new link renamed over `remote_path` (atomic), `pm2
    restart --update-env` every process, `pm2 save`. The only interruption is
    the restart itself.
 4. **Health check.** Healthy: the new release and the one before it are kept,
-   older ones removed. Not healthy: `remote_path` points back at the previous
+   older ones removed (only now: a failed release never costs the older
+   fallback). Not healthy: `remote_path` points back at the previous
    release, which is still built, and it is restarted (nothing is rebuilt;
    online migrations are not reverted). Exit 20, or 30 if that is not healthy either.
 
-The previous release stays on disk until the next deploy starts. To go back to
+The previous release stays on disk until a newer release is live and healthy. While a deploy
+builds, three releases can exist. To go back to
 it by hand: `ln -s <release> <remote_path>.tmp && mv -T <remote_path>.tmp
 <remote_path> && pm2 restart <process>`.
 
@@ -231,25 +242,44 @@ Moves a plain checkout to this layout, keeping the commit that is live (no new
 code ships, so there are no security checks). Needs `shared` in `deploy.json`
 on `origin/main`. `--dry-run` prints the plan. On the host, under the app's lock:
 
-1. Checks: `remote_path` is a plain checkout on the live commit with an origin,
-   every shared path exists in it, pm2 runs every process from it, free space.
+1. Checks: no offline recovery is open; `remote_path` is a plain checkout on
+   the live commit with an origin; every shared path exists in it and is not a
+   symbolic link, nor holds one that leads out of it (relative) or into the
+   checkout (absolute), since a copy of such a link would point elsewhere; pm2
+   runs every process from it; free space.
 2. Creates `<remote_path>-deploy/`: `repo.git` (bare, the checkout's origin),
    fetches the live commit, copies the shared paths to `shared/`.
 3. Builds the release (worktree, shared paths linked, `npm ci`, build, no
    migrations) while the checkout keeps serving. A failure removes it (exit 20).
-4. The switch: `pm2 stop` every process; copy the shared paths again, so what
-   the app wrote until it stopped is kept; move the checkout to
+4. **What the release would not have.** Every path `git status` shows in the
+   checkout (untracked, ignored, or a changed tracked file) that is not a
+   shared path and that the freshly built release does not show too (so not
+   `node_modules`, `.next` and other build output) must be named with
+   `--leave-behind <path>`: it stays in the old checkout and the release runs
+   without it. Otherwise the setup refuses (exit 10, nothing changed), lists
+   them and prints the command with every `--leave-behind`. Data the app needs
+   or writes (a SQLite file, uploads) belongs in `shared` instead.
+5. The switch: `pm2 stop` every process; step 4 again (the app may have written
+   new paths); copy the shared paths again, so what the app wrote until it
+   stopped is kept. From here `shared/` holds the only current copy, marked by
+   `<remote_path>-deploy/setup-switching`. Move the checkout to
    `<remote_path>-deploy/pre-release-checkout`; link `remote_path` to the
    release; `pm2 restart`; `pm2 save`. The interruption is a stop and a start.
-5. Health check. Not healthy: stop, remove the link, move the checkout back,
-   restart it (exit 20; 30 if that fails too).
+6. Health check. Healthy: the marker is deleted. Not healthy, or any step of
+   the switch failed: stop, remove the link, move the checkout back, and,
+   when the marker exists, copy the shared paths from `shared/` back into it
+   (whatever the new release wrote meanwhile is kept), restart it, health
+   check, delete the marker (exit 20; 30 if that fails too, and the marker stays).
 
-It then lists what the old checkout holds outside git and not shared (build
-output, old `.env` backups, notes) and prints the command to delete it; it
-deletes nothing itself. Running it again on an app that is set up does
-nothing; an interrupted run is started over (before the switch, the checkout
-is never modified). pm2 keeps its recorded directory (the same path, now a
-link), so existing processes need no change.
+Before the switch a setup never modifies the checkout, so a run that ends
+there is simply started over. A run interrupted during its switch (the host
+restarts, the job is killed) leaves the marker, and `remote_path` may then be
+missing or point at the release: every `deploy` refuses on the Mac and names
+the run, and the next `deploy --setup-releases` first does the undo above from
+whatever state it finds, then sets up again. Running it on an app that is set
+up does nothing. It prints the command to delete the old checkout and deletes
+nothing itself. pm2 keeps its recorded directory (the same path, now a link),
+so existing processes need no change.
 
 The shared paths of the node apps on `sontiac` (read from the host on Dec 1, 2026):
 

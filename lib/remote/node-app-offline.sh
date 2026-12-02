@@ -248,14 +248,8 @@ offline_preflight() {
   local backup_dir="$DEPLOY_HOME/backups/$NAME" trial="$DEPLOY_HOME/backups/$NAME/$RUN_ID.trial"
   local cmd value version server_version_num blocks block_size free size
 
+  # An open recovery was refused already, by release_preflight (node-app.sh), for every kind of release.
   section "preflight: can the database be backed up and restored?"
-  if [ -e "$DEPLOY_HOME/state/$NAME.recovery" ]; then
-    value=$(cat "$DEPLOY_HOME/state/$NAME.recovery" 2>/dev/null)
-    log "PREFLIGHT: the release of run ${value:-?} is not settled: its database restore or code rollback did not finish."
-    log "    Finish it with: bash $DEPLOY_HOME/runs/${value:-<run id>}/job.sh --recover"
-    log "    If you settled the database by hand instead, delete $DEPLOY_HOME/state/$NAME.recovery and deploy again."
-    return 1
-  fi
   for cmd in pg_dump pg_restore psql node; do
     command -v "$cmd" >/dev/null 2>&1 || { log "PREFLIGHT: $cmd is not installed on this host"; return 1; }
   done
@@ -526,10 +520,8 @@ offline_release() {
 
   offline_preflight || { refuse "offline migrations cannot be run safely here (see the preflight above)"; return; }
 
-  # At most two releases at a time: the live one and the new one.
-  prune_releases "$prev_release"
   # No migrations yet; the database is not touched and the app is not stopped.
-  create_release no-migrate || { build_failed "$prev"; return; }
+  create_release || { abandon_release "$prev" "building the new release failed" build-failed; return; }
 
   if migrations_pending; then
     offline_window "$prev" "$prev_release"

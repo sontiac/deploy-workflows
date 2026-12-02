@@ -9,16 +9,24 @@
 #
 # Covers, for a node-app (releases, see README.md "Releases"):
 #   - a plain checkout is refused until `deploy --setup-releases`; its dry run
-#     changes nothing; the setup keeps the live commit, moves .env and a data
-#     directory to shared/ (with what the app wrote up to the stop), leaves the
-#     checkout in pre-release-checkout and lists what it holds outside git; a
-#     second setup does nothing
+#     changes nothing; the setup refuses a shared path that is a symbolic link
+#     or holds one leading out of it, and a path outside git that is neither
+#     shared nor made by the build until it is confirmed with --leave-behind
+#     (also when the app writes one while stopping: undone); an unhealthy setup
+#     is undone keeping what the release wrote to shared/; a setup interrupted
+#     during its switch (checkout moved aside, no link) blocks deploys and is
+#     undone then redone by the next setup, keeping what was written to shared/;
+#     the setup keeps the live commit, moves .env and a data directory to
+#     shared/, leaves the checkout in pre-release-checkout; a second setup does
+#     nothing
 #   - a good deploy: the old version answers, unchanged and without an error,
 #     during the whole build (a probe polls it every 0.1 s); then one restart
 #     switches to the new release
-#   - a failed build: never stopped or restarted, the failed release removed
+#   - a failed build: never stopped or restarted, the failed release removed, the
+#     older fallback kept, the live version health-checked (30 when unhealthy)
 #   - a failed health check: back on the previous release, nothing rebuilt
 #   - retention: the live release and the one before it
+#   - an open offline recovery blocks an online release
 #   - refusals: a shared link replaced by a plain file, a pm2 process recorded
 #     with a release's own directory, a shared path the commit tracks, a held
 #     lock, unpushed commits, an invalid deploy.json
@@ -40,6 +48,9 @@
 #     version fails its health check: the column and its data come back, exit 20
 #   - the build fails: the app was never stopped, the database is untouched, exit 20
 #   - every failed release goes back to the previous release without rebuilding it
+#   - the same app with online migrations: a failed build runs no migration; a
+#     failed migration restarts nothing and checks the live version; an open
+#     recovery blocks it although its deploy.json is no longer offline
 #   - preflight refusals, each exit 10 with nothing changed: an extra schema,
 #     a missing pg_dump, an object another role owns, a failed migration
 #     already recorded, a DATABASE_URL parameter the tools cannot honour, a
@@ -264,8 +275,16 @@ EOF
 const http = require("http"), fs = require("fs");
 const env = fs.readFileSync(".env", "utf8");
 const secret = (env.match(/^SECRET=(.*)$/m) || [])[1];
-// test double: a release (not the plain checkout) fails to start while .env asks for it
-if (env.includes("FAIL_IN_RELEASE") && process.cwd().includes("/releases/")) process.exit(1);
+// test double: a release (not the plain checkout) writes to the shared data, then fails to start, while .env asks for it
+if (env.includes("FAIL_IN_RELEASE") && process.cwd().includes("/releases/")) {
+  fs.appendFileSync("data/notes.txt", "written by the failed release\n");
+  process.exit(1);
+}
+// test double: writes a new file while it is being stopped, when asked to
+process.on("SIGTERM", () => {
+  if (fs.existsSync("write-on-stop")) fs.writeFileSync("late.log", "written while stopping\n");
+  process.exit(0);
+});
 fs.appendFileSync("data/starts.log", fs.readFileSync("version.txt", "utf8").trim() + "\n");
 http.createServer((req, res) => {
   let code = 500, body = "";
@@ -316,29 +335,76 @@ EOF
   expect_deploy "setup: dry run" 0 --setup-releases --dry-run
   expect_log "setup: the dry run prints the setup plan" "Plan: set up releases for e2e-app"
   expect_equal "setup: the dry run changes nothing" "$(on_box 'test -L /srv/app || test -e /srv/app-deploy || echo plain')" plain
-  # A setup whose release does not come up healthy is undone: the plain checkout serves again.
+  # A shared path must not be a symbolic link, nor hold one leading out of it: copied, it would point elsewhere.
+  on_box 'cd /srv/app && mv .env env.real && ln -s env.real .env'
+  expect_deploy "setup: a shared path that is a symbolic link refuses" 10 --setup-releases
+  expect_log "...and names it" "/srv/app/.env is a symbolic link"
+  on_box 'cd /srv/app && rm .env && mv env.real .env'
+  on_box 'ln -s ../version.txt /srv/app/data/version-link'
+  expect_deploy "setup: a link leading out of a shared directory refuses" 10 --setup-releases
+  expect_log "...and names it" "/srv/app/data/version-link -> ../version.txt leads out of the shared path data"
+  on_box 'rm /srv/app/data/version-link'
+  expect_equal "setup refusals: still the plain checkout" "$(on_box 'test -d /srv/app && ! test -L /srv/app && echo plain')" plain
+
+  # What the checkout holds outside git, neither shared nor made by the build, must be confirmed.
+  on_box 'echo "notes of the owner" >/srv/app/notes.md'
+  reset_pm2_calls
+  expect_deploy "setup: an unconfirmed path outside git refuses" 10 --setup-releases
+  expect_log "...and lists it" "    notes.md"
+  expect_no_log "...but not the build output" "    built.txt"
+  expect_no_log "...nor the dependencies" "    node_modules"
+  expect_no_log "...nor the shared paths" "    data"
+  expect_log "...and prints the command that confirms it" "deploy --setup-releases --leave-behind notes.md"
+  expect_equal "...decided after the build, before anything was stopped" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
+  expect_equal "...and the release it built is removed" "$(releases)" 0
+
+  # Checked again once stopped: a path the app writes while stopping is caught, and the setup undone.
+  on_box 'touch /srv/app/write-on-stop'
+  expect_deploy "setup: a path written while stopping: undone" 20 --setup-releases --leave-behind notes.md --leave-behind write-on-stop
+  expect_log "...and lists it" "    late.log"
+  expect_equal "...the plain checkout serves again" "$(on_box 'test -d /srv/app && ! test -L /srv/app && echo plain')/$(body)" "plain/A s1"
+  on_box 'rm /srv/app/write-on-stop /srv/app/late.log'
+
+  # A setup whose release does not come up healthy is undone, keeping what the release wrote meanwhile.
   on_box 'echo FAIL_IN_RELEASE=1 >>/srv/app/.env'
-  expect_deploy "setup with an unhealthy release: undone" 20 --setup-releases
+  expect_deploy "setup with an unhealthy release: undone" 20 --setup-releases --leave-behind notes.md
   expect_log "setup undone: says so" "UNDONE: e2e-app runs from the plain checkout"
   expect_equal "setup undone: /srv/app is the plain checkout again" "$(on_box 'test -d /srv/app && ! test -L /srv/app && git -C /srv/app rev-parse HEAD')" "$A"
-  expect_equal "setup undone: no release and no old checkout left aside" "$(on_box 'ls /srv/app-deploy/releases | wc -l; test -e /srv/app-deploy/pre-release-checkout && echo aside' | tr -d ' ' | paste -sd' ' -)" 0
+  expect_equal "setup undone: no release, no old checkout aside, no marker" \
+    "$(on_box 'ls /srv/app-deploy/releases | wc -l; test -e /srv/app-deploy/pre-release-checkout && echo aside; test -e /srv/app-deploy/setup-switching && echo marker' | tr -d ' ' | paste -sd' ' -)" 0
+  expect_equal "setup undone: what the release wrote after the switch is in the checkout" \
+    "$(on_box 'grep -c "written by the failed release" /srv/app/data/notes.txt')" 1
   expect_equal "setup undone: the app answers" "$(body)" "A s1"
   on_box 'sed -i "/FAIL_IN_RELEASE/d" /srv/app/.env'
 
+  # A setup interrupted during its switch: stopped, final copy made, marker written, checkout moved aside,
+  # then the host went down before the link existed; the app wrote to shared/ in between.
   on_box 'echo "written before the setup" >>/srv/app/data/notes.txt'
+  on_box 'pm2 stop e2e-web && rm -rf /srv/app-deploy/shared/data /srv/app-deploy/shared/.env &&
+    cp -a /srv/app/data /srv/app/.env /srv/app-deploy/shared/ && echo interrupted-run >/srv/app-deploy/setup-switching &&
+    mv -T /srv/app /srv/app-deploy/pre-release-checkout && echo "written after the switch" >>/srv/app-deploy/shared/data/notes.txt'
+  expect_deploy "interrupted setup: a deploy refuses on the Mac" 1
+  expect_log "...and names the run" "the setup of run interrupted-run on box was interrupted during its switch"
+  expect_deploy "interrupted setup: the setup's dry run" 0 --setup-releases --dry-run
+  expect_log "...says it undoes it first" "was INTERRUPTED during its switch (/srv/app: missing)"
   reset_pm2_calls
-  expect_deploy "setup, after an undone one" 0 --setup-releases
+  expect_deploy "interrupted setup: the setup finishes the undo, then sets up" 0 --setup-releases --leave-behind notes.md
+  expect_log "...says so" "was interrupted during its switch: undoing it first"
   expect_equal "setup: /srv/app links to a release" "$(on_box 'readlink /srv/app | sed "s|/releases/.*|/releases/|"')" /srv/app-deploy/releases/
+  expect_equal "setup: the marker is gone" "$(on_box 'test -e /srv/app-deploy/setup-switching && echo marker || echo none')" none
   expect_equal "setup: the live commit is kept" "$(live)" "$A"
   expect_equal "setup: the app answers from the release, with the shared .env" "$(body)" "A s1"
   expect_equal "setup: .env is a link to shared/" "$(on_box 'readlink "$(readlink /srv/app)/.env"')" /srv/app-deploy/shared/.env
-  expect_equal "setup: what the app wrote before the stop is in shared/" "$(on_box 'cat /srv/app-deploy/shared/data/notes.txt')" "written before the setup"
-  expect_equal "setup: the app's start log carries on in shared/ (the first start, the undo's, this one)" "$(starts)" 3
+  expect_equal "setup: what the app wrote before the interrupted switch is in shared/" \
+    "$(on_box 'grep -c "written before the setup" /srv/app-deploy/shared/data/notes.txt')" 1
+  expect_equal "setup: ...and what it wrote to shared/ after that switch" \
+    "$(on_box 'grep -c "written after the switch" /srv/app-deploy/shared/data/notes.txt')" 1
+  expect_equal "setup: the app's start log carries on in shared/ (a start, three undos, this one)" "$(starts)" 5
   expect_equal "setup: the old checkout is kept aside" "$(on_box 'git -C /srv/app-deploy/pre-release-checkout rev-parse HEAD')" "$A"
-  expect_log "setup: lists what the old checkout holds outside git" "    built.txt"
-  expect_no_log "setup: ...but not the shared paths" "    data"
+  expect_equal "setup: the confirmed path stays there" "$(on_box 'cat /srv/app-deploy/pre-release-checkout/notes.md')" "notes of the owner"
+  expect_log "setup: names what was left behind" "Left behind in /srv/app-deploy/pre-release-checkout, as confirmed: notes.md"
   expect_log "setup: says how to delete the old checkout" "rm -rf /srv/app-deploy/pre-release-checkout"
-  expect_equal "setup: one stop, one start" "$(pm2_call_count stop)/$(pm2_call_count restart)" "1/1"
+  expect_equal "setup: the undo's stop and start, then the setup's" "$(pm2_call_count stop)/$(pm2_call_count restart)" "2/2"
   expect_equal "setup: pm2 still records the path of the link" "$(on_box 'cat /tmp/fake-pm2/e2e-web.cwd')" /srv/app
   expect_deploy "setup a second time: nothing to do" 0 --setup-releases
   expect_log "setup a second time: says so" "set up already"
@@ -361,7 +427,7 @@ EOF
   expect_equal "good deploy: the probe polled through the whole build (30 polls or more)" "$([ "$before_restart" -ge 30 ] && echo yes || echo "no: $before_restart")" yes
   expect_equal "good deploy: after the restart the probe sees the new version" "$(on_box 'tail -n 1 /tmp/probe.log | cut -d" " -f2-')" "B s1 200"
   expect_equal "good deploy: two releases (the live one and the one before it)" "$(releases)" 2
-  expect_equal "good deploy: the shared data carried over" "$(starts)" 4
+  expect_equal "good deploy: the shared data carried over" "$(starts)" 6
 
   # An OFFLINE_SCHEMA_DIR in the remote user's environment must not turn the offline path on for an app that did not opt in.
   E2E_DOCKER_ARGS='-e OFFLINE_SCHEMA_DIR=.' expect_deploy "online app with OFFLINE_SCHEMA_DIR exported on the host" 0
@@ -376,8 +442,14 @@ EOF
   expect_equal "failed build: never stopped or restarted" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
   expect_equal "failed build: the same release is live" "$(on_box 'readlink /srv/app')" "$B_RELEASE"
   expect_equal "failed build: app answers" "$(body)" "B s1"
-  expect_equal "failed build: the failed release is removed, the live one kept" "$(releases)" 1
+  expect_equal "failed build: the failed release is removed; the live one and the one before it are kept" "$(releases)" 2
+  expect_log "failed build: the live version was health-checked before reporting it healthy" "health check of the live version"
   expect_equal "failed build: history says build-failed" "$(on_box 'tail -n 1 ~/.deploy/history.tsv | cut -f4')" build-failed
+  # The live version is checked, not assumed: unhealthy (here made so by hand), the failed build ends in 30.
+  on_box 'echo 500 >"$(readlink /srv/app)/built.txt"'
+  expect_deploy "failed build while the live version is unhealthy" 30
+  expect_log "...says so" "THE LIVE VERSION IS NOT HEALTHY"
+  on_box 'echo 200 >"$(readlink /srv/app)/built.txt"'
 
   git rm -q fail-build && echo 500 >status.txt && echo D >version.txt && commit_and_push "D: serves 500"
   expect_deploy "failed health check rolls back" 20
@@ -385,11 +457,18 @@ EOF
   expect_equal "failed health check: live commit is B again" "$(live)" "$B"
   expect_equal "failed health check: app answers" "$(body)" "B s1"
   expect_equal "failed health check: nothing was rebuilt (one npm ci, the new release's)" "$(grep -c 'npm ci (in' "$WORK/last.log")" 1
-  expect_equal "failed health check: the failed release is removed" "$(releases)" 1
+  expect_equal "failed health check: the failed release is removed, the older fallback kept" "$(releases)" 2
 
   echo 200 >status.txt && echo E >version.txt && commit_and_push "E: fixed"
 
   # ----- refusals before anything changes
+  # An offline release waiting for its recovery blocks every release, even one whose deploy.json is not offline.
+  on_box 'mkdir -p ~/.deploy/state && echo some-run >~/.deploy/state/e2e-app.recovery'
+  reset_pm2_calls
+  expect_deploy "an open recovery blocks an online release" 10
+  expect_log "...and names the recover command" "some-run/job.sh --recover"
+  expect_equal "...and nothing restarted or removed" "$(pm2_call_count restart)/$(releases)" "0/2"
+  on_box 'rm ~/.deploy/state/e2e-app.recovery'
   on_box 'cp --remove-destination /srv/app-deploy/shared/.env /srv/app/.env'
   reset_pm2_calls
   expect_deploy "a shared link replaced by a plain file refuses" 10
@@ -1005,6 +1084,47 @@ DROP OWNED BY reader;
 DROP ROLE reader;
 REVOKE ALL ON SCHEMA public FROM appuser;
 SQL
+
+  # ----- the same app with online migrations ("migrations" left out): every process builds before any migration runs
+
+  local live_release
+  live_release=$(on_box 'readlink /srv/offapp')
+  jq 'del(.processes[0].migrations)' deploy.json >deploy.tmp && mv deploy.tmp deploy.json
+  mkdir prisma/migrations/20260111000000_online
+  echo 'CREATE TABLE "OnlineOnly" ("id" INTEGER NOT NULL);' >prisma/migrations/20260111000000_online/migration.sql
+  touch fail-build
+  commit_and_push "O12: online, a migration pending, the build fails"
+  before=$(snapshot)
+  reset_pm2_calls
+  expect_deploy "online migrations, the build fails" 20
+  expect_equal "online, build fails: the migration did not run (builds come first)" "$(snapshot)" "$before"
+  expect_equal "online, build fails: nothing stopped or restarted" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
+  expect_equal "online, build fails: previous code healthy" "$(http_code http://127.0.0.1:4125/)" 200
+  git rm -q fail-build
+  echo 'SELECT * FROM a_table_that_does_not_exist;' >prisma/migrations/20260111000000_online/migration.sql
+  commit_and_push "O13: online, the migration fails"
+  reset_pm2_calls
+  expect_deploy "online migrations, the migration fails" 20
+  expect_log "online, migration fails: says the database may be partly migrated" "a migration failed; the database may be partly migrated"
+  expect_log "online, migration fails: the live version was health-checked" "health check of the live version"
+  expect_equal "online, migration fails: nothing stopped or restarted" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
+  expect_equal "online, migration fails: the same release is live" "$(on_box 'readlink /srv/offapp')" "$live_release"
+  expect_equal "online, migration fails: history says migration-failed" "$(on_box 'tail -n 1 ~/.deploy/history.tsv | cut -f4')" migration-failed
+  offsql <<<"delete from _prisma_migrations where migration_name = '20260111000000_online'"
+
+  # An open recovery blocks the release even after deploy.json stopped saying offline: it must not prune or restart.
+  local releases_before
+  releases_before=$(on_box 'ls /srv/offapp-deploy/releases')
+  on_box 'echo some-run >~/.deploy/state/e2e-offline.recovery'
+  reset_pm2_calls
+  expect_deploy "an open recovery blocks a release whose config is no longer offline" 10
+  expect_log "...and names the recover command" "some-run/job.sh --recover"
+  expect_equal "...nothing restarted" "$(pm2_call_count restart)" 0
+  expect_equal "...no release removed" "$(on_box 'ls /srv/offapp-deploy/releases')" "$releases_before"
+  on_box 'rm ~/.deploy/state/e2e-offline.recovery'
+  git rm -rq prisma/migrations/20260111000000_online
+  jq '.processes[0].migrations = "offline"' deploy.json >deploy.tmp && mv deploy.tmp deploy.json
+  commit_and_push "O14: offline again"
 
   # ----- configuration
   cd "$WORK/offapp"
