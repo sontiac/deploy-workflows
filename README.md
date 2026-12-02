@@ -184,8 +184,15 @@ in it depends on the link.
    release; every shared path exists in `shared/` and is still a link in the
    live release; pm2 restarts every process from `remote_path` (below); free
    space for one more release the size of the live one, plus 2 GiB.
-2. `git worktree add` the commit as `releases/<run id>`, link the shared paths
-   into it, then per process `npm ci` and the build. Once every process
+2. `git worktree add` the commit as `releases/<run id>`, then per process
+   `npm ci` and the build. **The build never sees the live state:** the
+   candidate's shared links point into `<remote_path>-deploy/build-shared/`,
+   which holds a read-only copy of each shared *file* (an `.env`) and nothing
+   of a shared *directory* (the app's data). After the build each link must
+   still be the one the build got (a build that replaced it with a file or
+   another link fails the release, which never starts); it is then pointed at
+   `shared/`, and every shared path of the candidate is checked to be exactly
+   its link to `shared/`. Once every process
    built: `prisma migrate deploy` (online migrations), once per
    `prisma_schema_dir`, so the database only changes for a release that is
    ready. The live version keeps serving, untouched. A failure here removes the
@@ -301,9 +308,11 @@ in the checkout or in `shared/`. On the host, under the app's lock:
    is confirmed healthy.
 
 **The undo** (a failure after step 4, or the next `deploy --setup-releases`
-after an interruption): stop every recorded process and check that every pm2
-process running from the app is stopped, or change nothing (exit 30). Then
-it checks the whole state before its first change: where the checkout is
+after an interruption) first checks the whole layout, read-only, so that an
+undo that could not finish never stops an app that serves (exit 30, nothing
+stopped or changed). Then it stops every recorded process and checks that every
+pm2 process running from the app is stopped, or changes nothing (exit 30), and
+checks the layout again before its first change: where the checkout is
 (the old checkout must exist while `remote_path` is the link), where each
 shared path is (a path in both places or in neither stops it), and, if the
 candidate was started, that it did not replace a shared link with a file of
@@ -315,10 +324,14 @@ marker cannot be retired). Each step looks where things are, so an undo
 interrupted at any point simply runs again, and nothing is ever overwritten.
 
 **After an interruption** `deploy --setup-releases` looks for the marker
-before anything else: it reads only `host` and `remote_path` from the
-`deploy.json` of the `origin/main` the clone already has, and does not fetch
-origin or validate the config. When the marker exists it only undoes (exit 20,
-or 30), with what the marker recorded; run it again to set up, with the
+before anything else, without fetching origin or validating the config, at
+every host and `remote_path` it knows of: the ones the clone recorded when it
+last started a setup (`.git/deploy-setup-pending`, kept until a setup or undo
+ends with 0 or 20), and the ones in the `deploy.json` of the `origin/main` the
+clone already has, if it can be read. (The full plan of a setup looks there
+too, with the fetched config.) When the marker exists it only undoes (exit 20,
+or 30), with what the marker recorded, and under the lock of the app name the
+marker records, whatever `deploy.json` says now; run it again to set up, with the
 `deploy.json` of the time. Meanwhile every `deploy` refuses on the Mac and
 names the run. Before step 4 a setup changes nothing that matters, so a run
 that ends there is simply started over.
@@ -424,7 +437,15 @@ migrated (the job died before the backup was recorded) and from the moment a
 restore was verified, before any process starts again. Then `--recover` only puts
 the code back: a restore is never repeated once the previous version may have
 written (a restore that worked followed by a failed code rollback, exit 30, keeps
-what was written since). Same exit codes
+what was written since). Likewise `recovery/candidate-started` is written, synced,
+just before the new version starts on the migrated database: only the job that
+watches that start restores after a failed health check (it stops every
+process, checks that all are stopped, and removes the file, synced, before
+restoring, so that if the restore fails `--recover` still finishes it). A later `--recover`
+never restores then (the new version may have accepted writes): if the new
+version is live and healthy it finishes the release (exit 0); otherwise it puts
+the previous code back on the migrated database (20, or 30 if that is not
+healthy, leaving the decision to you). Same exit codes
 (20 when it works, 30 when it does not). A failed restore changes nothing (the
 transaction rolls back), so run it again after fixing what failed. Only an
 unfinished release can be recovered. A recovery opened by an older version of this tool
@@ -434,11 +455,11 @@ several roles holding privileges would not match. Each app has one open recovery
 (`~/.deploy/state/<name>.recovery`, the run id): it opens when a run's pause
 begins, before anything stops, and closes only when that run ends healthy on the new version, when a
 restore ends healthy on the previous one (automatic or by `--recover`), or when
-you delete the file by hand after settling the database yourself. While one is
+you delete the file by hand after settling the database yourself. If it cannot
+be closed, the run does not report success (exit 30), even with the new version
+healthy. While one is
 open the preflight of every later release refuses (exit 10, nothing changed)
-and names the run, its recover command and the file to delete. If deleting the
-file fails after a healthy release, the log warns loudly: delete it by hand and
-do not run `--recover`. `--recover` refuses
+and names the run, its recover command and the file to delete. `--recover` refuses
 (exit 10, nothing changed) unless it names that run, unless the saved state is
 fine and, when a restore is needed, the dump and `pg_restore -l` are fine, the previous release is still there on its commit, and (for a restore) `.env` still names the database that
 was backed up, and if `remote_path` points at another release than the failed run's or the one before it. `history.tsv`

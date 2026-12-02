@@ -27,12 +27,16 @@
 #   - the setup: an abandoned release removed before the space check, the live
 #     commit kept, data/ moved (same inode) with every write, the confirmed
 #     paths left in pre-release-checkout; a second setup does nothing
+#   - an ordinary deploy's build is isolated the same way (a hostile build: the
+#     live state untouched; a replaced link: refused before the start, exit 20)
 #   - the candidate's build reads a copy of .env and nothing of data/: what a
 #     build writes there is never live, and a build that replaces a shared link
 #     is refused at the switch before the candidate starts
-#   - an undo checks the whole state before its first change (old checkout
-#     gone: nothing changes); after an interruption it neither fetches origin
-#     nor reads today's deploy.json (both broken in the test)
+#   - an undo checks the whole state before it stops anything (old checkout
+#     gone: no stop, nothing changes); after an interruption it neither fetches
+#     origin nor reads today's deploy.json: the marker is found from what the
+#     clone recorded (deploy.json broken, renamed, moved in the test) and the
+#     lock is taken under the name in the marker
 #   - --setup-releases on a set-up app checks on the host: healthy (0), down
 #     (30), an open offline recovery (10)
 #   - renames never copy across file systems; a mount inside a shared path or
@@ -86,7 +90,10 @@
 #   - once a restore is verified it is recorded before anything starts, and
 #     --recover then only puts the code back: a write made after the restore
 #     survives; a job killed in the pause leaves an open recovery (deploys and
-#     --setup-releases refuse) that --recover finishes without a restore
+#     --setup-releases refuse) that --recover finishes without a restore; a job
+#     killed after the new version started: --recover never restores, and
+#     finishes the healthy release keeping its writes (exit 0); a recovery that
+#     cannot be closed after a healthy release fails the deploy (exit 30)
 #   - recovery is only possible for an unfinished release: refused after a release
 #     that succeeded and after a recovery that succeeded (a later write survives),
 #     refused for another database in .env, a missing or unreadable dump (the app
@@ -193,6 +200,14 @@ on_box 'cat >/usr/local/bin/pm2 && chmod +x /usr/local/bin/pm2' <<'EOF'
 state=/tmp/fake-pm2
 mkdir -p "$state"
 printf '%s %s\n' "$(date +%s.%N)" "$*" >>"$state/calls.log"
+# run-on "<command> <n>" runs the script run-on.sh at the n-th call of <command> from now, then goes on.
+if [ -f "$state/run-on" ]; then
+  read -r run_command run_count <"$state/run-on"
+  if [ "$run_command" = "$1" ]; then
+    if [ "$run_count" -le 1 ]; then rm -f "$state/run-on"; bash "$state/run-on.sh"
+    else echo "$run_command $((run_count - 1))" >"$state/run-on"; fi
+  fi
+fi
 if [ -f "$state/kill-on" ]; then
   read -r kill_command kill_count <"$state/kill-on"
   if [ "$kill_command" = "$1" ]; then
@@ -477,7 +492,13 @@ EOF
   expect_deploy "setup interrupted at its first stop" 99 --setup-releases "${LB[@]}"
   expect_equal "...the marker was written before the outage began" "$(on_box 'grep -c e2e-app /srv/app-deploy/setup-switching/run')" 1
   expect_equal "...the app still serves from the checkout" "$(body)" "A s1"
-  expect_deploy "...the next setup undoes it" 20 --setup-releases "${LB[@]}"
+  expect_equal "...this clone recorded where it ran" "$(cat .git/deploy-setup-pending | paste -sd' ' -)" "box /srv/app"
+  # deploy.json on origin/main is not even JSON now: the undo is found from what this clone recorded.
+  echo '{ broken' >deploy.json && commit_and_push "B1: deploy.json broken"
+  expect_deploy "...the next setup undoes it, with deploy.json broken" 20 --setup-releases "${LB[@]}"
+  expect_log "...found from the record, locked under the marker's name" "holding the lock ~/.deploy/locks/e2e-app.lock"
+  expect_equal "...the record is gone once undone" "$(test -e .git/deploy-setup-pending && echo record || echo none)" none
+  git revert --no-edit HEAD >/dev/null && git push -q origin main
   expect_equal "...plain checkout serving, no marker, no release" \
     "$(on_box 'test -L /srv/app && echo link; test -e /srv/app-deploy/setup-switching && echo marker; ls /srv/app-deploy/releases | wc -l' | tr -d ' ' | paste -sd' ' -)/$(body)" "0/A s1"
 
@@ -497,17 +518,23 @@ EOF
   on_box 'rm /tmp/fake-pm2/fail-stop'
   # The whole state is checked before the first change: with the checkout gone, the link stays.
   on_box 'mv /srv/app-deploy/pre-release-checkout /root/checkout.away'
+  reset_pm2_calls
   expect_deploy "undo with the old checkout gone: changes nothing" 30 --setup-releases
   expect_log "...says so" "the checkout /srv/app-deploy/pre-release-checkout is missing"
+  expect_log "...before stopping anything" "UNDO NOT STARTED"
+  expect_equal "...no stop was even tried" "$(pm2_call_count stop)" 0
   expect_equal "...the link and the data stay" "$(on_box 'test -L /srv/app && test -d /srv/app-deploy/shared/data && echo unchanged')" unchanged
   on_box 'mv /root/checkout.away /srv/app-deploy/pre-release-checkout'
   # The undo uses what the interrupted run recorded, never today's origin or deploy.json: here origin
-  # cannot be reached, and deploy.json on origin/main is invalid, no longer shares data/ but shares
-  # uploads/. Undone with today's, data/ would stay in shared/ and uploads/ would be emptied.
-  jq '.shared = [".env", "uploads"] | .bogus = true' deploy.json >deploy.tmp && mv deploy.tmp deploy.json && commit_and_push "B2: invalid, other shared paths"
+  # cannot be reached, and deploy.json on origin/main is invalid, names the app differently, puts it at
+  # another remote_path, no longer shares data/ but shares uploads/. Undone with today's, data/ would
+  # stay in shared/ and uploads/ would be emptied; locked under today's name, it could race a deploy.
+  jq '.shared = [".env", "uploads"] | .bogus = true | .name = "e2e-renamed" | .remote_path = "/srv/elsewhere"' deploy.json >deploy.tmp &&
+    mv deploy.tmp deploy.json && commit_and_push "B2: invalid, renamed, moved, other shared paths"
   on_box 'mv /srv/origin/app.git /srv/origin/app.git.away'
-  expect_deploy "undo with origin unreachable and deploy.json invalid: uses what the interrupted run recorded" 20 --setup-releases
-  expect_log "...without fetching or reading today's deploy.json" "it does not fetch origin or read today's deploy.json"
+  expect_deploy "undo with origin unreachable and deploy.json changed: uses what the interrupted run recorded" 20 --setup-releases
+  expect_log "...without reading today's deploy.json" "not today's deploy.json"
+  expect_log "...under the marker's app name" "holding the lock ~/.deploy/locks/e2e-app.lock"
   expect_log "...says so on the host" "using the configuration run"
   on_box 'mv /srv/origin/app.git.away /srv/origin/app.git'
   expect_equal "...data/ is back in the checkout with every write" \
@@ -678,6 +705,19 @@ EOF
   expect_equal "retention: the app answers F" "$(body)" "F s1"
   local F
   F=$(git rev-parse HEAD)
+
+  # An ordinary deploy's build reads a copy of .env and nothing of data/ either; a build that replaces a
+  # shared link is refused before the candidate ever starts.
+  on_box 'echo HOSTILE_BUILD_REPLACES=1 >>/srv/app-deploy/shared/.env'
+  reset_pm2_calls
+  expect_deploy "deploy whose build replaces a shared link: refused before the start" 20
+  expect_log "...says so" "the build replaced /srv/app-deploy/releases/"
+  expect_equal "...nothing stopped or restarted, the same release live" "$(pm2_call_count stop)$(pm2_call_count restart)/$(live)" "00/$F"
+  on_box 'sed -i "/HOSTILE_BUILD/d" /srv/app-deploy/shared/.env && echo HOSTILE_BUILD=1 >>/srv/app-deploy/shared/.env'
+  expect_deploy "deploy whose build writes to the shared paths: deployed, the live state untouched" 0
+  expect_equal "...what the build wrote is not in shared/, the copies are gone, the release links to shared/" \
+    "$(on_box 'grep -c WRITTEN_BY_BUILD /srv/app-deploy/shared/.env; grep -c "written by the build" /srv/app-deploy/shared/data/notes.txt; test -e /srv/app-deploy/build-shared && echo copies; readlink "$(readlink /srv/app)/.env"' | paste -sd' ' -)" "0 0 /srv/app-deploy/shared/.env"
+  on_box 'sed -i "/HOSTILE_BUILD/d" /srv/app-deploy/shared/.env'
 
   echo G >version.txt && commit_and_push "G"
   docker exec -d -w /root "$CONTAINER" bash -c 'mkdir -p ~/.deploy/locks && flock ~/.deploy/locks/e2e-app.lock sleep 15'
@@ -1338,6 +1378,38 @@ SQL
   expect_deploy "after the recovery, --setup-releases on the set-up app checks it healthy" 0 --setup-releases
   git rm -rq prisma/migrations/20260112000000_killed
   commit_and_push "O16: no killed migration"
+
+  # ----- the job dies after the new version started (at its pm2 save): --recover must not restore
+  mkdir prisma/migrations/20260113000000_started
+  echo 'ALTER TABLE "Audit" ADD COLUMN "started" TEXT;' >prisma/migrations/20260113000000_started/migration.sql
+  commit_and_push "O17: a migration; the job dies once the new version started"
+  local O17
+  O17=$(git rev-parse HEAD)
+  on_box 'echo "save 1" >/tmp/fake-pm2/kill-on'
+  expect_deploy "offline, killed after the new version started" 99
+  run_id=$(on_box 'basename "$(ls -d ~/.deploy/runs/*/ | tail -n 1)"')
+  expect_equal "killed after start: the start was recorded before it, the restore not yet ruled out" \
+    "$(on_box "cd ~/.deploy/runs/$run_id/recovery && ls candidate-started database-settled 2>/dev/null" | paste -sd' ' -)" candidate-started
+  offsql <<<"insert into \"Note\" (title) values ('written by the new version')"
+  expect_deploy "killed after start: the next release refuses" 10
+  recover_run "$run_id"
+  expect_equal "killed after start: recover finishes the release, healthy, without a restore (exit 0)" "$rc" 0
+  expect_log "...says the backup is not restored" "the backup is NOT restored"
+  expect_no_log "...none ran" "RESTORE the database"
+  expect_equal "...the write is kept, the new version live" \
+    "$(offsql <<<"select count(*) from \"Note\" where title = 'written by the new version'")/$(live_off)" "1/$O17"
+  expect_equal "...the recovery is closed" "$(on_box 'ls ~/.deploy/state/e2e-offline.recovery 2>/dev/null | wc -l' | tr -d ' ')" 0
+  offsql <<<"delete from \"Note\" where title = 'written by the new version'"
+
+  # ----- the recovery cannot be closed after a healthy release: the deploy fails, it does not report success
+  mkdir prisma/migrations/20260114000000_unclosed
+  echo 'ALTER TABLE "Audit" ADD COLUMN "unclosed" TEXT;' >prisma/migrations/20260114000000_unclosed/migration.sql
+  commit_and_push "O18: a migration; its recovery cannot be closed"
+  on_box 'printf "rm -f ~/.deploy/state/e2e-offline.recovery && mkdir -p ~/.deploy/state/e2e-offline.recovery/blocked\n" >/tmp/fake-pm2/run-on.sh && echo "save 1" >/tmp/fake-pm2/run-on'
+  expect_deploy "offline, healthy but the recovery cannot be closed: not success" 30
+  expect_log "...says why" "its recovery stays open"
+  expect_equal "...the new version is live and healthy" "$(http_code http://127.0.0.1:4125/)" 200
+  on_box 'rm -rf ~/.deploy/state/e2e-offline.recovery'
 
   # ----- configuration
   cd "$WORK/offapp"

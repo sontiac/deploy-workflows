@@ -385,10 +385,37 @@ mark_database_settled() {
 
 database_settled() { [ -e "$RUN_DIR/recovery/database-settled" ]; }
 
-# The recovery of the release that ended well is over: there is nothing to recover to.
+# Written, synced, just before the new version starts on the migrated database: from then on it may
+# accept writes, so a later --recover never restores the backup (it would erase them). Only this job,
+# which watches the start, restores after a failed health check.
+mark_candidate_started() {
+  local dir="$RUN_DIR/recovery"
+  : >"$dir/candidate-started" && sync -- "$dir/candidate-started" "$dir" ||
+    { log "could not record in $dir that the new version starts"; return 1; }
+}
+
+candidate_started() { [ -e "$RUN_DIR/recovery/candidate-started" ]; }
+
+# The job that watched the new version fail stopped every process to restore: nothing writes any more,
+# and the restore it decided on (losing what the failed version wrote, as documented) must stay
+# possible for --recover if it does not finish. Synced before the restore begins.
+commit_to_restore() {
+  local dir="$RUN_DIR/recovery"
+  candidate_started || return 0
+  rm -f -- "$dir/candidate-started" && sync -- "$dir" || { log "could not record in $dir that the restore begins"; return 1; }
+}
+
+# The recovery is over (the release ended healthy, or the previous version is back and healthy).
+# Fails when the record cannot be removed: the run must not report success while it stays.
 close_recovery() {
-  rm -f "$DEPLOY_HOME/state/$NAME.recovery" ||
-    log "WARNING: could not delete $DEPLOY_HOME/state/$NAME.recovery. Delete it by hand, and do NOT run --recover for run $RUN_ID: it would restore an old backup over live data."
+  if ! rm -f -- "$DEPLOY_HOME/state/$NAME.recovery" || [ -e "$DEPLOY_HOME/state/$NAME.recovery" ] ||
+    ! sync -- "$DEPLOY_HOME/state"; then
+    log "could not delete $DEPLOY_HOME/state/$NAME.recovery: every later release refuses while it exists."
+    log "    The app is healthy. Delete the file by hand once you have checked it; its --recover would not restore"
+    log "    the backup${1:+ ($1)}."
+    record_history recovery-not-closed
+    return 1
+  fi
 }
 
 # Sets REC_PREV REC_PREV_RELEASE and, unless the database is settled, REC_DUMP REC_DATABASE (host, port,
@@ -491,7 +518,8 @@ offline_restore_and_rollback() {
     section "the database needs no restore (nothing was migrated, or its restore was verified already)"
   else
     section "RESTORE the database from $dump"
-    if stop_processes && restore_database "$dump" && verify_restore && mark_database_settled; then
+    if stop_processes && check_app_processes stopped && commit_to_restore &&
+      restore_database "$dump" && verify_restore && mark_database_settled; then
       log "RESTORED: the database is back to what it was before the migrations."
     else
       log "RESTORE FAILED: the database may not be in the state it was dumped in."
@@ -503,7 +531,7 @@ offline_restore_and_rollback() {
   rollback "$prev" "$prev_release"
   rc=$?
   case $rc in
-    "$EXIT_ROLLED_BACK") close_recovery ;;
+    "$EXIT_ROLLED_BACK") close_recovery "the database is settled" || rc=$EXIT_ROLLBACK_FAILED ;;
     "$EXIT_ROLLBACK_FAILED")
       report_recovery "The database is as it was before the migrations, but the code rollback failed. The app is not serving a half state of the database." "$dump" ;;
   esac
@@ -517,7 +545,7 @@ offline_window() {
   section "migrations are pending: pausing $NAME"
   if ! open_recovery "$prev" "$prev_release"; then
     log "FAILED: the recovery could not be opened. Nothing was stopped; the database was not touched."
-    rm -f "$DEPLOY_HOME/state/$NAME.recovery"
+    rm -f -- "$DEPLOY_HOME/state/$NAME.recovery"
     abandon_release "$prev" "the pause could not begin" pause-failed
     return
   fi
@@ -543,10 +571,14 @@ offline_window() {
 
   # From here the database changes, so every failure restores the backup.
   section "prisma migrate deploy (in $OFFLINE_SCHEMA_DIR of the new release)"
-  if prisma_tool migrate deploy && { section "switch to the new release"; switch_to "$NEW_RELEASE"; } && restart_processes; then
+  if prisma_tool migrate deploy && { section "switch to the new release"; switch_to "$NEW_RELEASE"; } &&
+    mark_candidate_started && restart_processes; then
     section "health check"
     if check_health; then
-      close_recovery
+      if ! close_recovery "the new version started on the migrated database"; then
+        log "FAILED: $NAME is live and healthy on ${SHA:0:12}, but its recovery stays open (see above)."
+        return "$EXIT_ROLLBACK_FAILED"
+      fi
       release_succeeded "$prev" "$prev_release"
       return
     fi
@@ -563,7 +595,7 @@ offline_release() {
   offline_preflight || { refuse "offline migrations cannot be run safely here (see the preflight above)"; return; }
 
   # No migrations yet; the database is not touched and the app is not stopped.
-  create_release || { abandon_release "$prev" "building the new release failed" build-failed; return; }
+  build_candidate || { abandon_release "$prev" "building the new release failed" build-failed; return; }
 
   if migrations_pending; then
     offline_window "$prev" "$prev_release"
@@ -598,6 +630,10 @@ job_recover() {
     refuse "$REMOTE_PATH points at $live, not at run $RUN_ID's release or the one before it; a later deploy happened, so this backup is out of date"
     return
   fi
+  if candidate_started && ! database_settled; then
+    recover_started_candidate
+    return
+  fi
   if ! database_settled; then
     [ -f "$REC_DUMP" ] || { refuse "the backup $REC_DUMP does not exist"; return; }
     pg_restore -l "$REC_DUMP" >/dev/null || { refuse "pg_restore cannot read the backup $REC_DUMP"; return; }
@@ -609,6 +645,37 @@ job_recover() {
     fi
   fi
   offline_restore_and_rollback "$REC_PREV" "$REC_PREV_RELEASE" "$REC_DUMP"
+}
+
+# --recover after the new version started on the migrated database (the job died while it watched it):
+# the backup is never restored, since the new version may have accepted writes. If the new version is
+# live and healthy, the release is finished (exit 0). Otherwise only the code goes back; the previous
+# version runs on the migrated database, and may not be healthy there (exit 30, the recovery stays open).
+recover_started_candidate() {
+  local live
+  log "the new version started on the migrated database; the backup is NOT restored (it would erase what was written since)"
+  live=$(current_release) || { refuse "$REMOTE_PATH is not a link to a release"; return; }
+  if [ "$live" = "$NEW_RELEASE" ]; then
+    section "health check of the new version"
+    if check_health; then
+      close_recovery "the new version started on the migrated database" || return "$EXIT_ROLLBACK_FAILED"
+      log "RECOVERED: $NAME is live and healthy on the new version; the release is finished."
+      prune_releases "$NEW_RELEASE" "$REC_PREV_RELEASE"
+      record_history recovered-deployed
+      return "$EXIT_OK"
+    fi
+  fi
+  log "the new version is not live and healthy: putting the previous code back, on the migrated database"
+  rollback "$REC_PREV" "$REC_PREV_RELEASE"
+  case $? in
+    "$EXIT_ROLLED_BACK")
+      close_recovery "the code went back after the new version ran" || return "$EXIT_ROLLBACK_FAILED"
+      return "$EXIT_ROLLED_BACK" ;;
+    *)
+      log "The previous version is not healthy on the migrated database. The backup $REC_DUMP is from before the"
+      log "migrations; restoring it would erase what the new version wrote. Decide by hand."
+      return "$EXIT_ROLLBACK_FAILED" ;;
+  esac
 }
 
 # Entry point of an offline app's job: the normal one, plus --recover.

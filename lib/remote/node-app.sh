@@ -114,12 +114,22 @@ install_and_build() {
 }
 
 # The new release in its own directory, installed and built, its shared paths linked to $1 (default
-# $SHARED_DIR). Nothing live is touched.
+# $SHARED_DIR). Nothing live is touched. A deploy builds through build_candidate.
 create_release() {
   section "new release $NEW_RELEASE (${SHA:0:12}); the live version keeps serving, untouched"
   git -C "$REPO_DIR" worktree add --quiet --detach "$NEW_RELEASE" "$SHA" &&
     link_shared "$NEW_RELEASE" "${1:-$SHARED_DIR}" &&
     install_and_build "$NEW_RELEASE"
+}
+
+# The candidate of a deploy, built against $BUILD_SHARED (copies of the shared files, nothing of the
+# shared directories), then linked to shared/ and verified before anything else runs in it.
+build_candidate() {
+  local rc=0
+  prepare_build_copies "$SHARED_DIR" && create_release "$BUILD_SHARED" &&
+    point_candidate_at_shared && check_candidate_links || rc=1
+  rm -rf -- "$BUILD_SHARED"
+  return "$rc"
 }
 
 # Online migrations of the new release, once per prisma_schema_dir, after every process built: the
@@ -383,7 +393,7 @@ job_main() {
     return
   fi
 
-  create_release || { abandon_release "$prev" "building the new release failed" build-failed; return; }
+  build_candidate || { abandon_release "$prev" "building the new release failed" build-failed; return; }
   run_online_migrations || { abandon_release "$prev" "a migration failed; the database may be partly migrated" migration-failed; return; }
   switch_and_check "$prev" "$prev_release"
 }
@@ -475,6 +485,7 @@ write_setup_marker() {
   rm -rf -- "$tmp"
   if mkdir -- "$tmp" &&
     printf '%s\n' "$RUN_ID" >"$tmp/run" &&
+    printf '%s\n' "$NAME" >"$tmp/name" &&
     printf '%s\n' "$NEW_RELEASE" >"$tmp/release" &&
     printf '%s\n' "$HEALTH_URL" >"$tmp/health-url" &&
     write_list "$tmp/shared" "${SHARED_PATHS[@]}" &&
@@ -509,7 +520,7 @@ load_setup_marker() {
     log "$SETUP_MARKER is not a marker directory written by this tool"
     return 1
   fi
-  for f in run release health-url shared proc-names proc-dirs proc-ports; do
+  for f in run name release health-url shared proc-names proc-dirs proc-ports; do
     [ -f "$SETUP_MARKER/$f" ] || { log "$SETUP_MARKER/$f is missing"; return 1; }
   done
   MARKER_RUN=$(<"$SETUP_MARKER/run") && MARKER_RELEASE=$(<"$SETUP_MARKER/release") &&
@@ -520,6 +531,10 @@ load_setup_marker() {
     mapfile -d '' -t PROC_PORTS <"$SETUP_MARKER/proc-ports" || { log "could not read $SETUP_MARKER"; return 1; }
   MARKER_STARTED=0
   [ ! -e "$SETUP_MARKER/started" ] || MARKER_STARTED=1
+  if [ "$(<"$SETUP_MARKER/name")" != "$NAME" ]; then
+    log "$SETUP_MARKER is the setup of app '$(<"$SETUP_MARKER/name")', but this run holds the lock of '$NAME'"
+    return 1
+  fi
   if [ "${#PROC_NAMES[@]}" -eq 0 ] || [ "${#PROC_DIRS[@]}" -ne "${#PROC_NAMES[@]}" ] ||
     [ "${#PROC_PORTS[@]}" -ne "${#PROC_NAMES[@]}" ] || [ -z "$MARKER_RUN" ] ||
     [[ $MARKER_RELEASE != "$RELEASES_DIR"/* ]] || [[ ${MARKER_RELEASE#"$RELEASES_DIR"/} == */* ]]; then
@@ -753,21 +768,22 @@ check_shared_dir_empty() {
 }
 
 # What the candidate's build may read of the shared paths, in $BUILD_SHARED (its links point there
-# while it builds): a read-only copy of each shared FILE (an .env), nothing of a shared directory (the
-# app's data). The build never sees the live state, and nothing it does there is kept.
+# while it builds): a read-only copy of each shared FILE (an .env) found under $1 (the checkout during
+# a setup, $SHARED_DIR for a deploy), nothing of a shared directory (the app's data). The build never
+# sees the live state, and nothing it does there is kept.
 prepare_build_copies() {
-  local path
+  local from=$1 path
   rm -rf -- "$BUILD_SHARED" && mkdir -p -- "$BUILD_SHARED" || { log "could not create $BUILD_SHARED"; return 1; }
   for path in "${SHARED_PATHS[@]}"; do
-    [ -f "$REMOTE_PATH/$path" ] || continue
-    mkdir -p -- "$(dirname -- "$BUILD_SHARED/$path")" && cp -- "$REMOTE_PATH/$path" "$BUILD_SHARED/$path" &&
+    [ -f "$from/$path" ] || continue
+    mkdir -p -- "$(dirname -- "$BUILD_SHARED/$path")" && cp -- "$from/$path" "$BUILD_SHARED/$path" &&
       chmod 0400 -- "$BUILD_SHARED/$path" || { log "could not copy $path for the build"; return 1; }
   done
 }
 
-# At the switch, the processes stopped: each shared path of the candidate must still be exactly the
-# link the build got (a build that replaced it with a file or another link is refused), and is then
-# pointed at $SHARED_DIR, where the moved originals will be.
+# Once the build is over (for a setup: at the switch, the processes stopped): each shared path of the
+# candidate must still be exactly the link the build got (a build that replaced it with a file or
+# another link is refused), and is then pointed at $SHARED_DIR.
 point_candidate_at_shared() {
   local path link tmp
   for path in "${SHARED_PATHS[@]}"; do
@@ -782,7 +798,7 @@ point_candidate_at_shared() {
   done
 }
 
-# Just before the start: every shared path of the candidate is exactly the link to its moved original.
+# Before the candidate starts: every shared path of the candidate is exactly the link to its original in shared/.
 check_candidate_links() {
   local path link
   for path in "${SHARED_PATHS[@]}"; do
@@ -815,12 +831,19 @@ move_shared_out() {
 # so an undo that is interrupted can simply run again.
 undo_setup() {
   section "UNDO: put the plain checkout back at $REMOTE_PATH"
+  # Read-only first: an undo that could not finish must not stop an app that serves.
+  if ! plan_restore; then
+    log "UNDO NOT STARTED: the layout cannot be undone as it is (see above). Nothing was stopped or changed."
+    undo_failed
+    return
+  fi
   if ! { stop_processes && check_app_processes stopped; }; then
     log "UNDO STOPPED before changing anything: not every process that could write is stopped (see above)."
     undo_failed
     return
   fi
-  restore_checkout || { undo_failed; return; }
+  # Again, now that nothing writes: the state may have moved while the processes stopped.
+  plan_restore && apply_restore || { undo_failed; return; }
   if ! { restart_processes && { section "health check after undo"; check_health; }; }; then
     log "the checkout is back in place, but it did not start healthy."
     undo_failed
@@ -846,12 +869,13 @@ undo_failed() {
   return "$EXIT_ROLLBACK_FAILED"
 }
 
-# The filesystem part of the undo: the link removed, the checkout back at <app>, every shared path
-# renamed back into it. First every check, against the whole state; then the changes. Any state it
-# cannot explain stops it before it changes anything.
-restore_checkout() {
+# The filesystem part of the undo, in two halves. plan_restore only reads: it checks the whole state
+# and sets RESTORE_FROM (where the checkout is) and RESTORE_BACK (the shared paths to rename back);
+# any state it cannot explain fails it. apply_restore then removes the link, renames the checkout back
+# to <app> and every shared path back into it.
+plan_restore() {
   local path checkout in_checkout in_shared
-  local -a back=()
+  RESTORE_FROM="" RESTORE_BACK=()
   if [ -L "$REMOTE_PATH" ]; then
     if [ "$(readlink -- "$REMOTE_PATH")" != "$MARKER_RELEASE" ]; then
       log "$REMOTE_PATH links to $(readlink -- "$REMOTE_PATH"), not to $MARKER_RELEASE, the release of run $MARKER_RUN"
@@ -884,18 +908,22 @@ restore_checkout() {
     [ ! -e "$SHARED_DIR/$path" ] && [ ! -L "$SHARED_DIR/$path" ] || in_shared=1
     case $in_checkout$in_shared in
       10) ;;
-      01) back+=("$path") ;;
+      01) RESTORE_BACK+=("$path") ;;
       11) log "$path is both in $checkout and in $SHARED_DIR; which copy is current must be decided by hand"; return 1 ;;
       00) log "$path is neither in $checkout nor in $SHARED_DIR"; return 1 ;;
     esac
   done
+  RESTORE_FROM=$checkout
+}
 
+apply_restore() {
+  local path
   if [ -L "$REMOTE_PATH" ]; then rm -f -- "$REMOTE_PATH" || { log "could not remove the link $REMOTE_PATH"; return 1; }; fi
-  if [ "$checkout" = "$LEGACY_CHECKOUT" ]; then
+  if [ "$RESTORE_FROM" = "$LEGACY_CHECKOUT" ]; then
     rename_path "$LEGACY_CHECKOUT" "$REMOTE_PATH" || return 1
     log "moved the checkout back to $REMOTE_PATH"
   fi
-  for path in "${back[@]}"; do
+  for path in "${RESTORE_BACK[@]}"; do
     mkdir -p -- "$(dirname -- "$REMOTE_PATH/$path")" && rename_path "$SHARED_DIR/$path" "$REMOTE_PATH/$path" || return 1
     log "moved $path back into $REMOTE_PATH"
   done
@@ -995,7 +1023,7 @@ setup_main() {
   check_space "$REMOTE_PATH" || { refuse "not enough free space (see above)"; return; }
   fetch_commit || { refuse "could not fetch ${SHA:0:12} from origin"; return; }
   links=$(mktemp) || { refuse "cannot create a temporary file"; return; }
-  prepare_build_copies || { rm -f "$links"; refuse "could not prepare what the build reads (see above)"; return; }
+  prepare_build_copies "$REMOTE_PATH" || { rm -f "$links"; refuse "could not prepare what the build reads (see above)"; return; }
 
   create_release "$BUILD_SHARED" || { rm -f "$links"; abandon_release "$head" "building the release failed" build-failed; return; }
   if ! write_setup_marker; then

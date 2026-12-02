@@ -154,11 +154,14 @@ run_remote_job() {
   trap 'detached; exit $EXIT_DISCONNECTED' INT
 
   compose_job >"$WORK/job.sh"
+  # Where a setup may leave a marker, recorded before it can: the next --setup-releases looks there first.
+  [ "$MODE" = deploy ] || printf '%s\n%s\n' "$HOST" "$REMOTE_PATH" >"$SETUP_RECORD"
   set +e
   remote "$(launcher)" <"$WORK/job.sh"
   rc=$?
   set -e
   trap - INT
+  if [ "$MODE" != deploy ] && { [ "$rc" -eq "$EXIT_OK" ] || [ "$rc" -eq "$EXIT_ROLLED_BACK" ]; }; then rm -f "$SETUP_RECORD"; fi
 
   printf '\n'
   case $rc in
@@ -218,34 +221,43 @@ trap 'rm -rf "$WORK"' EXIT
 
 # ---------------------------------------------------------------- an interrupted setup first
 
-# Before anything that can fail for reasons of today (fetching origin, validating deploy.json), a
-# --setup-releases looks for the marker of an interrupted setup, which may have left the app stopped.
-# It finds the host from the deploy.json of the origin/main this clone already has. When there is a
-# marker, the undo needs nothing else: the host job reads what the interrupted run recorded.
-undo_interrupted_setup() {
-  local config marker_run
-  config=$(git show "origin/$DEPLOY_BRANCH:$CONFIG_FILE" 2>/dev/null) || return 0
-  NAME=$(jq -r '.name // ""' <<<"$config" 2>/dev/null) && TYPE=$(jq -r '.type // ""' <<<"$config" 2>/dev/null) &&
-    HOST=$(jq -r '.host // ""' <<<"$config" 2>/dev/null) && REMOTE_PATH=$(jq -r '.remote_path // ""' <<<"$config" 2>/dev/null) || return 0
-  [[ $NAME =~ ^[a-z0-9][a-z0-9-]*$ ]] && [ "$TYPE" = node-app ] && [ -n "$HOST" ] &&
-    [[ $REMOTE_PATH == /* ]] && [[ $REMOTE_PATH != */ ]] && [[ /$REMOTE_PATH/ != */../* ]] || return 0
-  APP_HOME="$REMOTE_PATH-deploy"
-  marker_run=$(remote "m=$(printf '%q' "$APP_HOME/setup-switching")
-    if [ -e \"\$m\" ] || [ -L \"\$m\" ]; then cat \"\$m/run\" 2>/dev/null || echo '(unreadable marker)'; else echo -; fi") ||
-    die "could not reach $HOST to look for an interrupted setup"
-  [ "$marker_run" != - ] || return 0
+# A setup that was interrupted after it wrote its marker may have left the app stopped. Before anything
+# that can fail for reasons of today (fetching origin, validating deploy.json), --setup-releases looks
+# for that marker on every host and remote_path it can know of without them: the ones this clone
+# recorded when it last started a setup (SETUP_RECORD, kept until a setup ends with 0 or 20), and the
+# ones in the deploy.json of the origin/main this clone already has. The undo needs nothing else: the
+# host job reads what the interrupted run recorded, and takes the lock under the name in the marker.
+SETUP_RECORD="$(git rev-parse --absolute-git-dir)/deploy-setup-pending"
 
+valid_target() { [ -n "$1" ] && [[ $1 != -* ]] && [[ $2 == /* ]] && [[ $2 != */ ]] && [[ /$2/ != */../* ]]; }
+
+# Prints "-", or the run and the app name of the marker at <host>:<remote_path>-deploy/setup-switching.
+probe_marker() {
+  local host=$1 path=$2
+  ssh "${SSH_OPTS[@]}" "$host" "m=$(printf '%q' "$path-deploy/setup-switching")
+    if [ -e \"\$m\" ] || [ -L \"\$m\" ]; then
+      printf '%s\t%s\n' \"\$(cat \"\$m/run\" 2>/dev/null || echo '(unreadable)')\" \"\$(cat \"\$m/name\" 2>/dev/null || echo '(unreadable)')\"
+    else echo -; fi"
+}
+
+# Sends the undo-only job for the marker found at HOST:REMOTE_PATH (run $1, app $2), and exits.
+run_undo() {
+  local marker_run=$1 marker_name=$2
+  [[ $marker_name =~ ^[a-z0-9][a-z0-9-]*$ ]] ||
+    die "the interrupted setup's marker at $HOST:$REMOTE_PATH-deploy/setup-switching does not name its app (got: $marker_name); look at it by hand"
+  NAME=$marker_name TYPE=node-app APP_HOME="$REMOTE_PATH-deploy"
   heading "Plan: undo the interrupted setup of $NAME on $HOST:$REMOTE_PATH"
   field "Layout" "the setup of run $marker_run was INTERRUPTED. This run only undoes it."
-  say "  It uses only what that run recorded in $APP_HOME/setup-switching (its processes, shared paths and"
-  say "  health URL); it does not fetch origin or read today's deploy.json. On $HOST, holding the lock"
-  say "  ~/.deploy/locks/$NAME.lock, detached from this terminal:"
-  say "    1. pm2 stop every process, and check that every pm2 process running from $REMOTE_PATH or $APP_HOME is"
-  say "       stopped. Otherwise nothing changes (exit 30)."
-  say "    2. check the whole state, then remove the link, rename the checkout back to $REMOTE_PATH and each shared"
-  say "       path back into it from wherever it is (nothing is copied or overwritten; a state it cannot explain"
-  say "       stops the undo before it changes anything)"
-  say "    3. pm2 restart, health check, retire the marker, remove the release: exit 20 (30 if not healthy or the"
+  say "  It uses only what that run recorded in $APP_HOME/setup-switching (its app name, processes, shared paths"
+  say "  and health URL), not today's deploy.json. On $HOST, holding the lock ~/.deploy/locks/$NAME.lock,"
+  say "  detached from this terminal:"
+  say "    1. check the whole layout, read-only: where the checkout is, where each shared path is. A state it"
+  say "       cannot explain stops the undo here, before anything is stopped (exit 30)."
+  say "    2. pm2 stop every process, and check that every pm2 process running from $REMOTE_PATH or $APP_HOME is"
+  say "       stopped; check the layout again. Otherwise nothing changes (exit 30)."
+  say "    3. remove the link, rename the checkout back to $REMOTE_PATH and each shared path back into it (nothing"
+  say "       is copied or overwritten)"
+  say "    4. pm2 restart, health check, retire the marker, remove the release: exit 20 (30 if not healthy or the"
   say "       marker stays; running this again continues the undo)"
   say "  Then run deploy --setup-releases again to set up."
   if [ "$DRY_RUN" = true ]; then
@@ -257,7 +269,33 @@ undo_interrupted_setup() {
   RUN_DIR_REMOTE=".deploy/runs/$RUN_ID"
   run_remote_job
 }
-[ "$MODE" != setup ] || undo_interrupted_setup
+
+find_interrupted_setup() {
+  local config host path probed=" " found
+  local -a targets=()
+  if [ -f "$SETUP_RECORD" ]; then
+    host=$(sed -n 1p "$SETUP_RECORD") path=$(sed -n 2p "$SETUP_RECORD")
+    ! valid_target "$host" "$path" || targets+=("$host" "$path")
+  fi
+  if config=$(git show "origin/$DEPLOY_BRANCH:$CONFIG_FILE" 2>/dev/null) &&
+    host=$(jq -r 'if (.host | type) == "string" then .host else "" end' <<<"$config" 2>/dev/null) &&
+    path=$(jq -r 'if (.remote_path | type) == "string" then .remote_path else "" end' <<<"$config" 2>/dev/null) &&
+    valid_target "$host" "$path"; then
+    targets+=("$host" "$path")
+  fi
+  set -- ${targets[@]+"${targets[@]}"}
+  while [ $# -ge 2 ]; do
+    host=$1 path=$2
+    shift 2
+    case $probed in *" $host:$path "*) continue ;; esac
+    probed+="$host:$path "
+    found=$(probe_marker "$host" "$path") || die "could not reach $host to look for an interrupted setup at $path"
+    [ "$found" != - ] || continue
+    HOST=$host REMOTE_PATH=$path
+    run_undo "${found%%$'\t'*}" "${found#*$'\t'}"
+  done
+}
+[ "$MODE" != setup ] || find_interrupted_setup
 
 # ---------------------------------------------------------------- what ships
 
@@ -303,17 +341,21 @@ fi
 # ---------------------------------------------------------------- production now
 
 if [ "$TYPE" = node-app ]; then
-  # Three lines: the live commit; the layout ("plain" checkout, "missing", or the target of the link);
-  # the run of a setup that was interrupted after it wrote its marker, or "-". While a setup is
+  # Four lines: the live commit; the layout ("plain" checkout, "missing", or the target of the link);
+  # the run of a setup that was interrupted after it wrote its marker, or "-"; the app name in that
+  # marker, or "-". While a setup is
   # interrupted, remote_path may be missing: the commit is then the old checkout's, moved aside.
   live_state=$(remote "p=$(printf '%q' "$REMOTE_PATH"); m=\"\$p-deploy/setup-switching\"
     git -C \"\$p\" rev-parse HEAD 2>/dev/null || { [ -e \"\$m\" ] && git -C \"\$p-deploy/pre-release-checkout\" rev-parse HEAD 2>/dev/null; } || echo none
     if [ -L \"\$p\" ]; then readlink \"\$p\"; elif [ -d \"\$p\" ]; then echo plain; else echo missing; fi
-    if [ -e \"\$m\" ] || [ -L \"\$m\" ]; then cat \"\$m/run\" 2>/dev/null || echo '(unreadable marker)'; else echo -; fi") ||
+    if [ -e \"\$m\" ] || [ -L \"\$m\" ]; then cat \"\$m/run\" 2>/dev/null || echo '(unreadable marker)'; else echo -; fi
+    cat \"\$m/name\" 2>/dev/null || echo -") ||
     die "could not reach $HOST"
   PROD=$(sed -n 1p <<<"$live_state")
   LAYOUT=$(sed -n 2p <<<"$live_state")
   INTERRUPTED_SETUP=$(sed -n 3p <<<"$live_state")
+  # A marker the early look missed (this clone knew neither host nor path): undo it, under its own name.
+  [ "$MODE" != setup ] || [ "$INTERRUPTED_SETUP" = - ] || run_undo "$INTERRUPTED_SETUP" "$(sed -n 4p <<<"$live_state")"
   [[ $PROD =~ ^[0-9a-f]{40}$ ]] || die "could not read the deployed commit at $HOST:$REMOTE_PATH (got: $PROD)"
   if [ "$MODE" = setup ]; then
     # The setup rebuilds the live commit in the new layout; deploy.json (for "shared") comes from origin/main.
@@ -321,15 +363,12 @@ if [ "$TYPE" = node-app ]; then
     SKIP_SECURITY=true
   fi
   # The commit built must not track a shared path: the release links it from the shared directory instead.
-  # (An undo of an interrupted setup builds nothing and uses the shared paths that setup recorded.)
-  if [ "$MODE" = deploy ] || [ "$INTERRUPTED_SETUP" = - ]; then
-    for ((i = 0; i < SHARED_COUNT; i++)); do
-      path=$(cfg ".shared[$i]")
-      if git cat-file -e "$SHA^{commit}" 2>/dev/null && [ -n "$(git ls-tree --name-only "$SHA" -- "$path")" ]; then
-        die "$CONFIG_FILE lists \"$path\" as shared, but commit ${SHA:0:12} tracks it; shared paths must stay out of git"
-      fi
-    done
-  fi
+  for ((i = 0; i < SHARED_COUNT; i++)); do
+    path=$(cfg ".shared[$i]")
+    if git cat-file -e "$SHA^{commit}" 2>/dev/null && [ -n "$(git ls-tree --name-only "$SHA" -- "$path")" ]; then
+      die "$CONFIG_FILE lists \"$path\" as shared, but commit ${SHA:0:12} tracks it; shared paths must stay out of git"
+    fi
+  done
 else
   PROD=$(remote "cat \"\$HOME/.deploy/state/$NAME.commit\" 2>/dev/null || echo unknown") ||
     die "could not reach $HOST"
@@ -349,19 +388,6 @@ layout_is_release() {
 plan_setup() {
   local path
   heading "Plan: set up releases for $NAME ($TYPE) on $HOST:$REMOTE_PATH"
-  if [ "$INTERRUPTED_SETUP" != - ]; then
-    field "Layout" "the setup of run $INTERRUPTED_SETUP was INTERRUPTED ($REMOTE_PATH: $LAYOUT). This run only undoes it."
-    say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock, detached from this terminal, using what that run"
-    say "  recorded in $APP_HOME/setup-switching (its processes, shared paths and health URL, not this deploy.json's):"
-    say "    1. pm2 stop every process, and check that every pm2 process running from $REMOTE_PATH or $APP_HOME is"
-    say "       stopped. Otherwise nothing changes (exit 30)."
-    say "    2. remove the link, move the checkout back to $REMOTE_PATH and each shared path back into it from"
-    say "       wherever it is (renames; nothing is copied or overwritten; a state it cannot explain stops the undo)"
-    say "    3. pm2 restart, health check, delete the marker and the release: exit 20 (30 if not healthy; the marker stays"
-    say "       and running this again continues the undo)"
-    say "  Then run deploy --setup-releases again to set up."
-    return
-  fi
   if layout_is_release; then
     field "Layout" "set up already: $REMOTE_PATH -> $LAYOUT"
     say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock: check that no offline recovery is open (exit 10 if one"
@@ -381,10 +407,14 @@ plan_setup() {
   say "       node_modules and build output), or the setup refuses and lists them with their sizes. Confirmed now:"
   if [ "${#LEAVE_BEHIND[@]}" -eq 0 ]; then say "         (none)"; else for path in "${LEAVE_BEHIND[@]}"; do say "         $path"; done; fi
   say "    3. create $APP_HOME/: repo.git (bare, origin as the checkout's), fetch ${SHA:0:12}; check free space; build"
-  say "       release $APP_HOME/releases/<run> (git worktree, shared paths linked through to the checkout, per process"
-  say "       npm ci and build, no migrations); the checkout keeps serving, untouched. A failure removes the release."
+  say "       release $APP_HOME/releases/<run> (git worktree, per process npm ci and build, no migrations); the checkout"
+  say "       keeps serving, untouched. The build never sees the live state: its shared links lead into"
+  say "       $APP_HOME/build-shared, read-only copies of the shared files and nothing of the shared directories."
+  say "       A failure removes the release."
   say "    4. write $APP_HOME/setup-switching: the processes, shared paths and health URL an undo will use"
-  say "    5. the switch: pm2 stop; check every process from the app is stopped; checks 1 and 2 again; MOVE each shared"
+  say "    5. the switch: pm2 stop; check every process from the app is stopped; checks 1 and 2 again; each shared link"
+  say "       of the release must still be the one its build got (or the setup is undone before it starts), and is"
+  say "       pointed at $APP_HOME/shared; MOVE each shared"
   say "       path into $APP_HOME/shared (one copy, never two); move the checkout to $APP_HOME/pre-release-checkout;"
   say "       link $REMOTE_PATH to the release; check the links inside the shared paths still lead where they did;"
   say "       pm2 restart; pm2 save"
@@ -452,8 +482,10 @@ plan_deploy() {
       say "       pg_dump, pg_restore, psql; DATABASE_URL from the shared $OFFLINE_SCHEMA_DIR/.env answers; schema public only,"
       say "       no extension, every object owned by the connecting role; free space >= 3x the database; a trial dump lists"
     fi
-    say "    2. build the new release $APP_HOME/releases/<run> from ${SHA:0:12} (git worktree, shared paths linked)."
-    say "       The live version keeps serving, untouched. Per process:"
+    say "    2. build the new release $APP_HOME/releases/<run> from ${SHA:0:12} (git worktree). The live version keeps"
+    say "       serving, untouched. The build never sees the live state: its shared links lead into $APP_HOME/build-shared"
+    say "       (read-only copies of the shared files, nothing of the shared directories); after it they must be unchanged,"
+    say "       or the release fails and never starts, and are pointed at $APP_HOME/shared. Per process:"
     for ((i = 0; i < PROC_COUNT; i++)); do
       p=".processes[$i]"
       say "       $(cfg "$p.pm2_name"): npm ci in $(cfg "$p.working_dir"), build: $(cfg "$p.build_cmd")"
