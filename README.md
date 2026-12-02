@@ -187,8 +187,9 @@ in it depends on the link.
 2. `git worktree add` the commit as `releases/<run id>`, then per process
    `npm ci` and the build. **The build never sees the live state:** the
    candidate's shared links point into `<remote_path>-deploy/build-shared/`,
-   which holds a read-only copy of each shared *file* (an `.env`) and nothing
-   of a shared *directory* (the app's data). After the build each link must
+   which holds a read-only copy of each shared *file* (an `.env`) and, for
+   each shared *directory*, an empty private one (a build may write under it;
+   nothing reaches the app's data). After the build each link must
    still be the one the build got (a build that replaced it with a file or
    another link fails the release, which never starts); it is then pointed at
    `shared/`, and every shared path of the candidate is checked to be exactly
@@ -282,8 +283,8 @@ in the checkout or in `shared/`. On the host, under the app's lock:
    (worktree, `npm ci`, build, no migrations) while the checkout serves. **The
    build never sees the live state:** its shared links point into
    `<remote_path>-deploy/build-shared/`, which holds a read-only copy of each
-   shared *file* (an `.env`) and nothing of a shared *directory* (the app's
-   data). A failure removes the release.
+   shared *file* (an `.env`) and, for each shared *directory*, an empty private
+   one (a build may write under it; nothing reaches the app's data). A failure removes the release.
 4. Writes the marker `<remote_path>-deploy/setup-switching/` (written whole,
    then renamed into place, and synced): this run's id, release, shared paths,
    processes and health URL. From here any failure, and any later
@@ -331,7 +332,9 @@ ends with 0 or 20), and the ones in the `deploy.json` of the `origin/main` the
 clone already has, if it can be read. (The full plan of a setup looks there
 too, with the fetched config.) When the marker exists it only undoes (exit 20,
 or 30), with what the marker recorded, and under the lock of the app name the
-marker records, whatever `deploy.json` says now; run it again to set up, with the
+marker records, whatever `deploy.json` says now (a marker written before markers
+named their app takes the name the clone's record and `deploy.json` give for
+that host and `remote_path`; when they disagree, or neither does, it stops); run it again to set up, with the
 `deploy.json` of the time. Meanwhile every `deploy` refuses on the Mac and
 names the run. Before step 4 a setup changes nothing that matters, so a run
 that ends there is simply started over.
@@ -443,9 +446,12 @@ watches that start restores after a failed health check (it stops every
 process, checks that all are stopped, and removes the file, synced, before
 restoring, so that if the restore fails `--recover` still finishes it). A later `--recover`
 never restores then (the new version may have accepted writes): if the new
-version is live and healthy it finishes the release (exit 0); otherwise it puts
-the previous code back on the migrated database (20, or 30 if that is not
-healthy, leaving the decision to you). Same exit codes
+version is live and healthy it finishes the release (exit 0). Otherwise it puts
+only the code back, on the migrated database, which the previous version's
+health check cannot vouch for (a page may answer while a write fails on a
+renamed column): it keeps the recovery open, keeps the new release, ends in 30
+and prints your choices (keep the previous version and close the recovery, deploy
+a fix, or restore the backup by hand accepting the loss). Same exit codes
 (20 when it works, 30 when it does not). A failed restore changes nothing (the
 transaction rolls back), so run it again after fixing what failed. Only an
 unfinished release can be recovered. A recovery opened by an older version of this tool

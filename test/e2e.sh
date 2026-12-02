@@ -36,7 +36,8 @@
 #     gone: no stop, nothing changes); after an interruption it neither fetches
 #     origin nor reads today's deploy.json: the marker is found from what the
 #     clone recorded (deploy.json broken, renamed, moved in the test) and the
-#     lock is taken under the name in the marker
+#     lock is taken under the name in the marker, or, for a marker without one
+#     (an older version's), the name the clone recorded
 #   - --setup-releases on a set-up app checks on the host: healthy (0), down
 #     (30), an open offline recovery (10)
 #   - renames never copy across file systems; a mount inside a shared path or
@@ -92,7 +93,9 @@
 #     survives; a job killed in the pause leaves an open recovery (deploys and
 #     --setup-releases refuse) that --recover finishes without a restore; a job
 #     killed after the new version started: --recover never restores, and
-#     finishes the healthy release keeping its writes (exit 0); a recovery that
+#     finishes the healthy release keeping its writes (exit 0), and with an
+#     unhealthy one puts only the code back, keeps the recovery open and the
+#     migrated database with its writes (exit 30); a recovery that
 #     cannot be closed after a healthy release fails the deploy (exit 30)
 #   - recovery is only possible for an unfinished release: refused after a release
 #     that succeeded and after a recovery that succeeded (a later write survives),
@@ -326,8 +329,11 @@ fs.writeFileSync("uploads/placeholder", "");
 // test double: a build that tries to change the shared state, when the .env it reads asks for it
 const env = fs.existsSync(".env") ? fs.readFileSync(".env", "utf8") : "";
 if (env.includes("HOSTILE_BUILD")) {
+  // .env is a read-only copy: as root (this test) the write lands in the copy, as any other user it fails
   try { fs.appendFileSync(".env", "WRITTEN_BY_BUILD=1\n"); } catch {}
-  try { fs.appendFileSync("data/notes.txt", "written by the build\n"); } catch {}
+  // data/ is an empty private directory: a build may write under it, and nothing reaches the app's data
+  fs.appendFileSync("data/notes.txt", "written by the build\n");
+  fs.writeFileSync("build-wrote-data", fs.readFileSync("data/notes.txt", "utf8"));
   if (env.includes("HOSTILE_BUILD_REPLACES")) { fs.writeFileSync(".env.tmp", env); fs.renameSync(".env.tmp", ".env"); }
 }
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
@@ -492,11 +498,14 @@ EOF
   expect_deploy "setup interrupted at its first stop" 99 --setup-releases "${LB[@]}"
   expect_equal "...the marker was written before the outage began" "$(on_box 'grep -c e2e-app /srv/app-deploy/setup-switching/run')" 1
   expect_equal "...the app still serves from the checkout" "$(body)" "A s1"
-  expect_equal "...this clone recorded where it ran" "$(cat .git/deploy-setup-pending | paste -sd' ' -)" "box /srv/app"
+  expect_equal "...this clone recorded where it ran" "$(cat .git/deploy-setup-pending | paste -sd' ' -)" "box /srv/app e2e-app"
   # deploy.json on origin/main is not even JSON now: the undo is found from what this clone recorded.
   echo '{ broken' >deploy.json && commit_and_push "B1: deploy.json broken"
+  # ...and the marker is one an older version wrote, without the app's name: the record supplies it.
+  on_box 'rm /srv/app-deploy/setup-switching/name'
   expect_deploy "...the next setup undoes it, with deploy.json broken" 20 --setup-releases "${LB[@]}"
-  expect_log "...found from the record, locked under the marker's name" "holding the lock ~/.deploy/locks/e2e-app.lock"
+  expect_log "...found from the record, locked under the recorded name" "holding the lock ~/.deploy/locks/e2e-app.lock"
+  expect_log "...the host says the marker named no app" "names no app (written by an older version); using 'e2e-app'"
   expect_equal "...the record is gone once undone" "$(test -e .git/deploy-setup-pending && echo record || echo none)" none
   git revert --no-edit HEAD >/dev/null && git push -q origin main
   expect_equal "...plain checkout serving, no marker, no release" \
@@ -715,6 +724,7 @@ EOF
   expect_equal "...nothing stopped or restarted, the same release live" "$(pm2_call_count stop)$(pm2_call_count restart)/$(live)" "00/$F"
   on_box 'sed -i "/HOSTILE_BUILD/d" /srv/app-deploy/shared/.env && echo HOSTILE_BUILD=1 >>/srv/app-deploy/shared/.env'
   expect_deploy "deploy whose build writes to the shared paths: deployed, the live state untouched" 0
+  expect_equal "...the build's write under data/ worked, in its own empty data/" "$(on_box 'cat "$(readlink /srv/app)/build-wrote-data"')" "written by the build"
   expect_equal "...what the build wrote is not in shared/, the copies are gone, the release links to shared/" \
     "$(on_box 'grep -c WRITTEN_BY_BUILD /srv/app-deploy/shared/.env; grep -c "written by the build" /srv/app-deploy/shared/data/notes.txt; test -e /srv/app-deploy/build-shared && echo copies; readlink "$(readlink /srv/app)/.env"' | paste -sd' ' -)" "0 0 /srv/app-deploy/shared/.env"
   on_box 'sed -i "/HOSTILE_BUILD/d" /srv/app-deploy/shared/.env'
@@ -1410,6 +1420,29 @@ SQL
   expect_log "...says why" "its recovery stays open"
   expect_equal "...the new version is live and healthy" "$(http_code http://127.0.0.1:4125/)" 200
   on_box 'rm -rf ~/.deploy/state/e2e-offline.recovery'
+
+  # ----- the job dies once an UNHEALTHY new version started: --recover puts only the code back, and says so
+  mkdir prisma/migrations/20260115000000_unhealthy
+  echo 'ALTER TABLE "Audit" ADD COLUMN "unhealthy" TEXT;' >prisma/migrations/20260115000000_unhealthy/migration.sql
+  echo 500 >status.txt
+  commit_and_push "O19: a migration; serves 500; the job dies once it started"
+  local before_o19
+  before_o19=$(live_off)
+  on_box 'echo "save 1" >/tmp/fake-pm2/kill-on'
+  expect_deploy "offline, killed after an unhealthy new version started" 99
+  run_id=$(on_box 'basename "$(ls -d ~/.deploy/runs/*/ | tail -n 1)"')
+  offsql <<<"insert into \"Note\" (title) values ('written on the migrated database')"
+  recover_run "$run_id"
+  expect_equal "unhealthy after start: recover is not a success (exit 30)" "$rc" 30
+  expect_log "...says only the code went back" "NOT RECOVERED: only the code went back. The database is MIGRATED"
+  expect_log "...and how to close the recovery once decided" "rm /root/.deploy/state/e2e-offline.recovery"
+  expect_no_log "...no restore ran" "RESTORE the database"
+  expect_equal "...the recovery stays open, the previous code is live" \
+    "$(on_box 'cat ~/.deploy/state/e2e-offline.recovery')/$(live_off)" "$run_id/$before_o19"
+  expect_equal "...the database stays migrated, with the write" \
+    "$(offsql <<<"select count(*) from information_schema.columns where table_name = 'Audit' and column_name = 'unhealthy'")/$(offsql <<<"select count(*) from \"Note\" where title = 'written on the migrated database'")" "1/1"
+  on_box 'rm ~/.deploy/state/e2e-offline.recovery'
+  offsql <<<"delete from \"Note\" where title = 'written on the migrated database'"
 
   # ----- configuration
   cd "$WORK/offapp"

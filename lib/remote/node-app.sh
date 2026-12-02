@@ -520,7 +520,7 @@ load_setup_marker() {
     log "$SETUP_MARKER is not a marker directory written by this tool"
     return 1
   fi
-  for f in run name release health-url shared proc-names proc-dirs proc-ports; do
+  for f in run release health-url shared proc-names proc-dirs proc-ports; do
     [ -f "$SETUP_MARKER/$f" ] || { log "$SETUP_MARKER/$f is missing"; return 1; }
   done
   MARKER_RUN=$(<"$SETUP_MARKER/run") && MARKER_RELEASE=$(<"$SETUP_MARKER/release") &&
@@ -531,7 +531,11 @@ load_setup_marker() {
     mapfile -d '' -t PROC_PORTS <"$SETUP_MARKER/proc-ports" || { log "could not read $SETUP_MARKER"; return 1; }
   MARKER_STARTED=0
   [ ! -e "$SETUP_MARKER/started" ] || MARKER_STARTED=1
-  if [ "$(<"$SETUP_MARKER/name")" != "$NAME" ]; then
+  if [ ! -e "$SETUP_MARKER/name" ]; then
+    # A marker written before markers named their app: bin/deploy sends this name only when the
+    # clone's record and its deploy.json agree on it for this host and remote_path.
+    log "$SETUP_MARKER names no app (written by an older version); using '$NAME', as this clone knows the app at $REMOTE_PATH"
+  elif [ "$(<"$SETUP_MARKER/name")" != "$NAME" ]; then
     log "$SETUP_MARKER is the setup of app '$(<"$SETUP_MARKER/name")', but this run holds the lock of '$NAME'"
     return 1
   fi
@@ -769,12 +773,17 @@ check_shared_dir_empty() {
 
 # What the candidate's build may read of the shared paths, in $BUILD_SHARED (its links point there
 # while it builds): a read-only copy of each shared FILE (an .env) found under $1 (the checkout during
-# a setup, $SHARED_DIR for a deploy), nothing of a shared directory (the app's data). The build never
+# a setup, $SHARED_DIR for a deploy), and for each shared DIRECTORY an empty private one, so a build
+# that writes under it (a cache, a placeholder) works without reaching the app's data. The build never
 # sees the live state, and nothing it does there is kept.
 prepare_build_copies() {
   local from=$1 path
   rm -rf -- "$BUILD_SHARED" && mkdir -p -- "$BUILD_SHARED" || { log "could not create $BUILD_SHARED"; return 1; }
   for path in "${SHARED_PATHS[@]}"; do
+    if [ -d "$from/$path" ]; then
+      mkdir -p -- "$BUILD_SHARED/$path" || { log "could not create an empty $path for the build"; return 1; }
+      continue
+    fi
     [ -f "$from/$path" ] || continue
     mkdir -p -- "$(dirname -- "$BUILD_SHARED/$path")" && cp -- "$from/$path" "$BUILD_SHARED/$path" &&
       chmod 0400 -- "$BUILD_SHARED/$path" || { log "could not copy $path for the build"; return 1; }

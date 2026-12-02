@@ -155,7 +155,7 @@ run_remote_job() {
 
   compose_job >"$WORK/job.sh"
   # Where a setup may leave a marker, recorded before it can: the next --setup-releases looks there first.
-  [ "$MODE" = deploy ] || printf '%s\n%s\n' "$HOST" "$REMOTE_PATH" >"$SETUP_RECORD"
+  [ "$MODE" = deploy ] || printf '%s\n%s\n%s\n' "$HOST" "$REMOTE_PATH" "$NAME" >"$SETUP_RECORD"
   set +e
   remote "$(launcher)" <"$WORK/job.sh"
   rc=$?
@@ -231,18 +231,38 @@ SETUP_RECORD="$(git rev-parse --absolute-git-dir)/deploy-setup-pending"
 
 valid_target() { [ -n "$1" ] && [[ $1 != -* ]] && [[ $2 == /* ]] && [[ $2 != */ ]] && [[ /$2/ != */../* ]]; }
 
-# Prints "-", or the run and the app name of the marker at <host>:<remote_path>-deploy/setup-switching.
+# Prints "-", or the run and the app name of the marker at <host>:<remote_path>-deploy/setup-switching
+# (the name "(none)" for a marker written before markers named their app).
 probe_marker() {
   local host=$1 path=$2
   ssh "${SSH_OPTS[@]}" "$host" "m=$(printf '%q' "$path-deploy/setup-switching")
     if [ -e \"\$m\" ] || [ -L \"\$m\" ]; then
-      printf '%s\t%s\n' \"\$(cat \"\$m/run\" 2>/dev/null || echo '(unreadable)')\" \"\$(cat \"\$m/name\" 2>/dev/null || echo '(unreadable)')\"
+      n=\$(if [ -e \"\$m/name\" ]; then cat \"\$m/name\" 2>/dev/null || echo '(unreadable)'; else echo '(none)'; fi)
+      printf '%s\t%s\n' \"\$(cat \"\$m/run\" 2>/dev/null || echo '(unreadable)')\" \"\$n\"
     else echo -; fi"
 }
 
-# Sends the undo-only job for the marker found at HOST:REMOTE_PATH (run $1, app $2), and exits.
+# The app name for a marker that names none: the name this clone knows for HOST:REMOTE_PATH, from its
+# setup record and from deploy.json (each counted only when its host and remote_path are these). They
+# must agree, and one of them must exist.
+fallback_name() {
+  local names=" " name
+  for name in "$@"; do
+    [ -n "$name" ] || continue
+    [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || die "the app name '$name' this clone knows for $HOST:$REMOTE_PATH is not valid"
+    case $names in *" $name "*) ;; *) names+="$name " ;; esac
+  done
+  set -- $names
+  [ $# -eq 1 ] || die "the interrupted setup's marker at $HOST:$REMOTE_PATH-deploy/setup-switching names no app, and this clone knows $([ $# -eq 0 ] && echo none || echo "several ($*)") for it; look at it by hand"
+  printf '%s' "$1"
+}
+
+# Sends the undo-only job for the marker found at HOST:REMOTE_PATH (run $1, app $2), and exits. A
+# marker that names no app takes the name the clone knows for that host and path ($3...).
 run_undo() {
   local marker_run=$1 marker_name=$2
+  shift 2
+  [ "$marker_name" != "(none)" ] || marker_name=$(fallback_name "$@")
   [[ $marker_name =~ ^[a-z0-9][a-z0-9-]*$ ]] ||
     die "the interrupted setup's marker at $HOST:$REMOTE_PATH-deploy/setup-switching does not name its app (got: $marker_name); look at it by hand"
   NAME=$marker_name TYPE=node-app APP_HOME="$REMOTE_PATH-deploy"
@@ -271,17 +291,20 @@ run_undo() {
 }
 
 find_interrupted_setup() {
-  local config host path probed=" " found
+  local config host path name probed=" " found rec_host="" rec_path="" rec_name="" cfg_host="" cfg_path="" cfg_name=""
   local -a targets=()
   if [ -f "$SETUP_RECORD" ]; then
-    host=$(sed -n 1p "$SETUP_RECORD") path=$(sed -n 2p "$SETUP_RECORD")
-    ! valid_target "$host" "$path" || targets+=("$host" "$path")
+    rec_host=$(sed -n 1p "$SETUP_RECORD") rec_path=$(sed -n 2p "$SETUP_RECORD") rec_name=$(sed -n 3p "$SETUP_RECORD")
+    ! valid_target "$rec_host" "$rec_path" || targets+=("$rec_host" "$rec_path")
   fi
   if config=$(git show "origin/$DEPLOY_BRANCH:$CONFIG_FILE" 2>/dev/null) &&
-    host=$(jq -r 'if (.host | type) == "string" then .host else "" end' <<<"$config" 2>/dev/null) &&
-    path=$(jq -r 'if (.remote_path | type) == "string" then .remote_path else "" end' <<<"$config" 2>/dev/null) &&
-    valid_target "$host" "$path"; then
-    targets+=("$host" "$path")
+    cfg_host=$(jq -r 'if (.host | type) == "string" then .host else "" end' <<<"$config" 2>/dev/null) &&
+    cfg_path=$(jq -r 'if (.remote_path | type) == "string" then .remote_path else "" end' <<<"$config" 2>/dev/null) &&
+    cfg_name=$(jq -r 'if (.name | type) == "string" then .name else "" end' <<<"$config" 2>/dev/null) &&
+    valid_target "$cfg_host" "$cfg_path"; then
+    targets+=("$cfg_host" "$cfg_path")
+  else
+    cfg_host="" cfg_path="" cfg_name=""
   fi
   set -- ${targets[@]+"${targets[@]}"}
   while [ $# -ge 2 ]; do
@@ -292,7 +315,8 @@ find_interrupted_setup() {
     found=$(probe_marker "$host" "$path") || die "could not reach $host to look for an interrupted setup at $path"
     [ "$found" != - ] || continue
     HOST=$host REMOTE_PATH=$path
-    run_undo "${found%%$'\t'*}" "${found#*$'\t'}"
+    name="" && [ "$rec_host:$rec_path" != "$host:$path" ] || name=$rec_name
+    run_undo "${found%%$'\t'*}" "${found#*$'\t'}" "$name" "$([ "$cfg_host:$cfg_path" != "$host:$path" ] || printf '%s' "$cfg_name")"
   done
 }
 [ "$MODE" != setup ] || find_interrupted_setup
@@ -343,19 +367,19 @@ fi
 if [ "$TYPE" = node-app ]; then
   # Four lines: the live commit; the layout ("plain" checkout, "missing", or the target of the link);
   # the run of a setup that was interrupted after it wrote its marker, or "-"; the app name in that
-  # marker, or "-". While a setup is
+  # marker, or "(none)". While a setup is
   # interrupted, remote_path may be missing: the commit is then the old checkout's, moved aside.
   live_state=$(remote "p=$(printf '%q' "$REMOTE_PATH"); m=\"\$p-deploy/setup-switching\"
     git -C \"\$p\" rev-parse HEAD 2>/dev/null || { [ -e \"\$m\" ] && git -C \"\$p-deploy/pre-release-checkout\" rev-parse HEAD 2>/dev/null; } || echo none
     if [ -L \"\$p\" ]; then readlink \"\$p\"; elif [ -d \"\$p\" ]; then echo plain; else echo missing; fi
     if [ -e \"\$m\" ] || [ -L \"\$m\" ]; then cat \"\$m/run\" 2>/dev/null || echo '(unreadable marker)'; else echo -; fi
-    cat \"\$m/name\" 2>/dev/null || echo -") ||
+    if [ -e \"\$m/name\" ]; then cat \"\$m/name\" 2>/dev/null || echo '(unreadable)'; else echo '(none)'; fi") ||
     die "could not reach $HOST"
   PROD=$(sed -n 1p <<<"$live_state")
   LAYOUT=$(sed -n 2p <<<"$live_state")
   INTERRUPTED_SETUP=$(sed -n 3p <<<"$live_state")
   # A marker the early look missed (this clone knew neither host nor path): undo it, under its own name.
-  [ "$MODE" != setup ] || [ "$INTERRUPTED_SETUP" = - ] || run_undo "$INTERRUPTED_SETUP" "$(sed -n 4p <<<"$live_state")"
+  [ "$MODE" != setup ] || [ "$INTERRUPTED_SETUP" = - ] || run_undo "$INTERRUPTED_SETUP" "$(sed -n 4p <<<"$live_state")" "$NAME"
   [[ $PROD =~ ^[0-9a-f]{40}$ ]] || die "could not read the deployed commit at $HOST:$REMOTE_PATH (got: $PROD)"
   if [ "$MODE" = setup ]; then
     # The setup rebuilds the live commit in the new layout; deploy.json (for "shared") comes from origin/main.

@@ -649,8 +649,10 @@ job_recover() {
 
 # --recover after the new version started on the migrated database (the job died while it watched it):
 # the backup is never restored, since the new version may have accepted writes. If the new version is
-# live and healthy, the release is finished (exit 0). Otherwise only the code goes back; the previous
-# version runs on the migrated database, and may not be healthy there (exit 30, the recovery stays open).
+# live and healthy, the release is finished (exit 0). Otherwise only the code goes back: the previous
+# version runs on the MIGRATED database, which its health check cannot vouch for (a page can answer
+# while a write path fails on a renamed column). So the recovery stays open and the run ends in 30,
+# leaving the decision to the operator.
 recover_started_candidate() {
   local live
   log "the new version started on the migrated database; the backup is NOT restored (it would erase what was written since)"
@@ -665,17 +667,23 @@ recover_started_candidate() {
       return "$EXIT_OK"
     fi
   fi
-  log "the new version is not live and healthy: putting the previous code back, on the migrated database"
-  rollback "$REC_PREV" "$REC_PREV_RELEASE"
-  case $? in
-    "$EXIT_ROLLED_BACK")
-      close_recovery "the code went back after the new version ran" || return "$EXIT_ROLLBACK_FAILED"
-      return "$EXIT_ROLLED_BACK" ;;
-    *)
-      log "The previous version is not healthy on the migrated database. The backup $REC_DUMP is from before the"
-      log "migrations; restoring it would erase what the new version wrote. Decide by hand."
-      return "$EXIT_ROLLBACK_FAILED" ;;
-  esac
+  section "the new version is not live and healthy: ONLY THE CODE goes back to ${REC_PREV:0:12}, on the migrated database"
+  if switch_to "$REC_PREV_RELEASE" && restart_processes; then
+    section "health check of the previous version on the migrated database (it cannot vouch for it)"
+    if check_health; then log "the previous version answers its health check"; else log "the previous version does NOT answer its health check"; fi
+  else
+    log "the previous version could not be started (see above)"
+  fi
+  log "NOT RECOVERED: only the code went back. The database is MIGRATED, with everything the new version wrote;"
+  log "    the previous version may fail on it where its health check does not look (a renamed or dropped column)."
+  log "    The new release is kept: $NEW_RELEASE. The backup from before the migrations is $REC_DUMP;"
+  log "    restoring it would erase what was written since the migrations. Decide one of:"
+  log "    - keep the previous version on the migrated database (check its writes work), then close the recovery:"
+  log "        rm $DEPLOY_HOME/state/$NAME.recovery"
+  log "    - fix and deploy a new version (it refuses until the recovery is closed as above)"
+  log "    - restore the backup by hand (pg_restore), accepting the loss, then close the recovery as above"
+  record_history recover-code-only
+  return "$EXIT_ROLLBACK_FAILED"
 }
 
 # Entry point of an offline app's job: the normal one, plus --recover.
