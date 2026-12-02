@@ -25,8 +25,8 @@ deploy.json committed on origin/main.
   --setup-releases   node-app only, once per app: move the plain checkout on the
                      host to the release layout (README.md, "Releases"), keeping
                      the commit that is live. Ships no new code. Does nothing
-                     when the app is set up already; finishes undoing a setup
-                     that was interrupted during its switch, then sets up.
+                     when the app is set up already. After a setup that was
+                     interrupted, only undoes it; run it again to set up.
   --leave-behind <path>
                      With --setup-releases, repeatable: confirms that <path>, which
                      the checkout holds outside git and which is neither shared
@@ -155,13 +155,13 @@ fi
 # ---------------------------------------------------------------- production now
 
 if [ "$TYPE" = node-app ]; then
-  # Three lines: the live commit; the layout ("plain" checkout, "missing", or the release the link
-  # points at); the run of a setup interrupted during its switch, or "-". While a setup is
+  # Three lines: the live commit; the layout ("plain" checkout, "missing", or the target of the link);
+  # the run of a setup that was interrupted after it wrote its marker, or "-". While a setup is
   # interrupted, remote_path may be missing: the commit is then the old checkout's, moved aside.
   live_state=$(remote "p=$(printf '%q' "$REMOTE_PATH"); m=\"\$p-deploy/setup-switching\"
     git -C \"\$p\" rev-parse HEAD 2>/dev/null || { [ -e \"\$m\" ] && git -C \"\$p-deploy/pre-release-checkout\" rev-parse HEAD 2>/dev/null; } || echo none
     if [ -L \"\$p\" ]; then readlink \"\$p\"; elif [ -d \"\$p\" ]; then echo plain; else echo missing; fi
-    cat \"\$m\" 2>/dev/null || echo -") ||
+    if [ -e \"\$m\" ] || [ -L \"\$m\" ]; then cat \"\$m/run\" 2>/dev/null || echo '(unreadable marker)'; else echo -; fi") ||
     die "could not reach $HOST"
   PROD=$(sed -n 1p <<<"$live_state")
   LAYOUT=$(sed -n 2p <<<"$live_state")
@@ -173,12 +173,15 @@ if [ "$TYPE" = node-app ]; then
     SKIP_SECURITY=true
   fi
   # The commit built must not track a shared path: the release links it from the shared directory instead.
-  for ((i = 0; i < SHARED_COUNT; i++)); do
-    path=$(cfg ".shared[$i]")
-    if git cat-file -e "$SHA^{commit}" 2>/dev/null && [ -n "$(git ls-tree --name-only "$SHA" -- "$path")" ]; then
-      die "$CONFIG_FILE lists \"$path\" as shared, but commit ${SHA:0:12} tracks it; shared paths must stay out of git"
-    fi
-  done
+  # (An undo of an interrupted setup builds nothing and uses the shared paths that setup recorded.)
+  if [ "$MODE" = deploy ] || [ "$INTERRUPTED_SETUP" = - ]; then
+    for ((i = 0; i < SHARED_COUNT; i++)); do
+      path=$(cfg ".shared[$i]")
+      if git cat-file -e "$SHA^{commit}" 2>/dev/null && [ -n "$(git ls-tree --name-only "$SHA" -- "$path")" ]; then
+        die "$CONFIG_FILE lists \"$path\" as shared, but commit ${SHA:0:12} tracks it; shared paths must stay out of git"
+      fi
+    done
+  fi
 else
   PROD=$(remote "cat \"\$HOME/.deploy/state/$NAME.commit\" 2>/dev/null || echo unknown") ||
     die "could not reach $HOST"
@@ -188,37 +191,57 @@ fi
 
 describe_commit() { git log -1 --format='%h %s (%an, %ad)' --date=short "$1"; }
 
+# True when remote_path is a link to a release of this app: a directory directly in <app>-deploy/releases.
+layout_is_release() {
+  local name=${LAYOUT#"$APP_HOME/releases/"}
+  [ "$name" != "$LAYOUT" ] && [ -n "$name" ] && [[ $name != */* ]]
+}
+
 # The plan of deploy --setup-releases; exits when there is nothing to do.
 plan_setup() {
   local path
   heading "Plan: set up releases for $NAME ($TYPE) on $HOST:$REMOTE_PATH"
   if [ "$INTERRUPTED_SETUP" != - ]; then
-    field "Layout" "the setup of run $INTERRUPTED_SETUP was INTERRUPTED during its switch ($REMOTE_PATH: $LAYOUT)"
-    say "  First, on $HOST: undo it. Stop the processes, put the plain checkout back at $REMOTE_PATH, copy the shared paths"
-    say "  back into it from $APP_HOME/shared (the current copy since that switch), start it, health check. Then set up:"
-  elif [ "$LAYOUT" != plain ]; then
+    field "Layout" "the setup of run $INTERRUPTED_SETUP was INTERRUPTED ($REMOTE_PATH: $LAYOUT). This run only undoes it."
+    say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock, detached from this terminal, using what that run"
+    say "  recorded in $APP_HOME/setup-switching (its processes, shared paths and health URL, not this deploy.json's):"
+    say "    1. pm2 stop every process, and check that every pm2 process running from $REMOTE_PATH or $APP_HOME is"
+    say "       stopped. Otherwise nothing changes (exit 30)."
+    say "    2. remove the link, move the checkout back to $REMOTE_PATH and each shared path back into it from"
+    say "       wherever it is (renames; nothing is copied or overwritten; a state it cannot explain stops the undo)"
+    say "    3. pm2 restart, health check, delete the marker and the release: exit 20 (30 if not healthy; the marker stays"
+    say "       and running this again continues the undo)"
+    say "  Then run deploy --setup-releases again to set up."
+    return
+  fi
+  if layout_is_release; then
     field "Layout" "set up already: $REMOTE_PATH -> $LAYOUT"
     heading "Nothing to do."
     exit "$EXIT_OK"
   fi
+  [ "$LAYOUT" = plain ] ||
+    die "$HOST:$REMOTE_PATH is $([ "$LAYOUT" = missing ] && echo missing || echo "a link to $LAYOUT"): neither a plain checkout nor a link to a release in $APP_HOME/releases. Look at it by hand."
   if git cat-file -e "$SHA^{commit}" 2>/dev/null; then field "Keeps" "the live commit $(describe_commit "$SHA")"; else field "Keeps" "the live commit $SHA (not in this clone)"; fi
   field "Shared" "${SHARED_LIST:-none} (from deploy.json on origin/$DEPLOY_BRANCH)"
   say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock, detached from this terminal:"
-  say "    1. checks: $REMOTE_PATH is a plain checkout on ${SHA:0:12} with an origin; every shared path exists in it;"
-  say "       pm2 runs $(cfg '[.processes[].pm2_name] | join(", ")') from $REMOTE_PATH; enough free space"
-  say "    2. create $APP_HOME/: repo.git (bare, origin as the checkout's), fetch ${SHA:0:12}, copy the shared paths to shared/"
-  say "       A shared path must not be a symbolic link, nor hold one leading out of it (copied, it would point elsewhere)."
-  say "    3. build release $APP_HOME/releases/<run> from ${SHA:0:12} (git worktree, shared paths linked, per process"
-  say "       npm ci and build, no migrations); the checkout keeps serving, untouched. A failure removes the release."
-  say "    4. what the checkout holds outside git (or changed) that is neither shared nor made by the build must each be"
-  say "       confirmed with --leave-behind, or the setup refuses and lists them. Confirmed now:"
+  say "    1. checks: $REMOTE_PATH is a plain checkout on ${SHA:0:12} with an origin; every shared path exists in it, is"
+  say "       not a symbolic link and holds none that would lead elsewhere once moved; pm2 runs"
+  say "       $(cfg '[.processes[].pm2_name] | join(", ")') from $REMOTE_PATH and no other process from there"
+  say "    2. every path git status shows in the checkout (untracked, ignored, changed) that is not shared stays behind"
+  say "       in the old checkout, and the release runs without it: each must be confirmed with --leave-behind (also"
+  say "       node_modules and build output), or the setup refuses and lists them with their sizes. Confirmed now:"
   if [ "${#LEAVE_BEHIND[@]}" -eq 0 ]; then say "         (none)"; else for path in "${LEAVE_BEHIND[@]}"; do say "         $path"; done; fi
-  say "    5. the switch: pm2 stop; step 4 again; copy the shared paths again, after which $APP_HOME/shared holds their"
-  say "       only current copy; move the checkout to $APP_HOME/pre-release-checkout; link $REMOTE_PATH to the release;"
+  say "    3. create $APP_HOME/: repo.git (bare, origin as the checkout's), fetch ${SHA:0:12}; check free space; build"
+  say "       release $APP_HOME/releases/<run> (git worktree, shared paths linked through to the checkout, per process"
+  say "       npm ci and build, no migrations); the checkout keeps serving, untouched. A failure removes the release."
+  say "    4. write $APP_HOME/setup-switching: the processes, shared paths and health URL an undo will use"
+  say "    5. the switch: pm2 stop; check every process from the app is stopped; checks 1 and 2 again; MOVE each shared"
+  say "       path into $APP_HOME/shared (one copy, never two); move the checkout to $APP_HOME/pre-release-checkout;"
+  say "       link $REMOTE_PATH to the release; check the links inside the shared paths still lead where they did;"
   say "       pm2 restart; pm2 save"
   say "    6. health: $HEALTH_URL answers 2xx/3xx, every process online with its port open; 6 tries, 5s apart"
-  say "    7. on failure after the stop: stop, put the checkout back, copy the shared paths back into it, restart it (exit 20)."
-  say "       If this run is interrupted during the switch, the next deploy --setup-releases finishes that undo first."
+  say "    7. on failure after step 4: stop, check stopped, move everything back, restart the checkout (exit 20)."
+  say "       If this run is interrupted after step 4, the next deploy --setup-releases does that undo."
   say "  The old checkout stays in pre-release-checkout; delete it by hand once checked. No security checks: no new code ships."
 }
 
@@ -264,7 +287,7 @@ plan_deploy() {
 
   if [ "$TYPE" = node-app ]; then
     if [ "$INTERRUPTED_SETUP" != - ]; then
-      field "Layout" "the setup of run $INTERRUPTED_SETUP was INTERRUPTED during its switch. Run deploy --setup-releases to finish it."
+      field "Layout" "the setup of run $INTERRUPTED_SETUP was INTERRUPTED. Run deploy --setup-releases to undo it."
     elif [ "$LAYOUT" = plain ]; then
       field "Layout" "NOT SET UP: $REMOTE_PATH is a plain checkout. Run deploy --setup-releases once first."
     else
@@ -329,9 +352,11 @@ if [ "$DRY_RUN" = true ]; then
 fi
 if [ "$MODE" = deploy ] && [ "$TYPE" = node-app ]; then
   [ "$INTERRUPTED_SETUP" = - ] ||
-    die "the setup of run $INTERRUPTED_SETUP on $HOST was interrupted during its switch. Finish it with: deploy --setup-releases (nothing was deployed)"
+    die "the setup of run $INTERRUPTED_SETUP on $HOST was interrupted. Undo it with: deploy --setup-releases (nothing was deployed)"
   [ "$LAYOUT" != plain ] ||
     die "$HOST:$REMOTE_PATH is a plain checkout. Set up the release layout once with: deploy --setup-releases (nothing was deployed)"
+  layout_is_release ||
+    die "$HOST:$REMOTE_PATH is not a link to a release in $APP_HOME/releases ($LAYOUT); nothing was deployed"
 fi
 
 # ---------------------------------------------------------------- local work

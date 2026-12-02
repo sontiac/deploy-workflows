@@ -67,6 +67,29 @@ check_health() {
   return 1
 }
 
+# Deletes the run directories (any app's) older than RUN_RETENTION_DAYS, except a run an open offline
+# recovery names: its job.sh is the recover command and its recovery/ the state that command needs.
+# Runs before the app's lock is taken, so it never trusts what it cannot read: when a recovery
+# marker or the list of runs cannot be read, it deletes nothing this time.
+prune_runs() {
+  local marker run dir tmp
+  local -A keep=()
+  for marker in "$DEPLOY_HOME/state"/*.recovery; do
+    [ -e "$marker" ] || continue
+    run=$(<"$marker") && [ -n "$run" ] || { log "WARNING: could not read $marker; no old run directory is deleted this time"; return 0; }
+    keep[$run]=1
+  done
+  tmp=$(mktemp) || return 0
+  if [ -d "$DEPLOY_HOME/runs" ] &&
+    find "$DEPLOY_HOME/runs" -mindepth 1 -maxdepth 1 -type d -mtime "+$RUN_RETENTION_DAYS" -print0 >"$tmp"; then
+    while IFS= read -r -d '' dir; do
+      [ -z "${keep[${dir##*/}]:-}" ] || continue
+      rm -rf -- "$dir" || log "WARNING: could not delete the old run directory $dir"
+    done <"$tmp"
+  fi
+  rm -f "$tmp"
+}
+
 # Entry point. Without arguments: take this app's lock and re-run the job
 # while holding it. `flock -o` keeps the lock in flock's own process, so
 # nothing the job starts (npm, a pm2 daemon spawned on demand) can inherit
@@ -80,7 +103,7 @@ job_entry() {
   fi
 
   mkdir -p "$DEPLOY_HOME/locks" "$DEPLOY_HOME/state"
-  find "$DEPLOY_HOME/runs" -mindepth 1 -maxdepth 1 -type d -mtime "+$RUN_RETENTION_DAYS" -exec rm -rf {} + 2>/dev/null
+  prune_runs
 
   local rc
   flock -n -o -E "$EXIT_LOCKED" "$DEPLOY_HOME/locks/$NAME.lock" bash "$RUN_DIR/job.sh" --locked

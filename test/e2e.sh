@@ -9,16 +9,26 @@
 #
 # Covers, for a node-app (releases, see README.md "Releases"):
 #   - a plain checkout is refused until `deploy --setup-releases`; its dry run
-#     changes nothing; the setup refuses a shared path that is a symbolic link
-#     or holds one leading out of it, and a path outside git that is neither
-#     shared nor made by the build until it is confirmed with --leave-behind
-#     (also when the app writes one while stopping: undone); an unhealthy setup
-#     is undone keeping what the release wrote to shared/; a setup interrupted
-#     during its switch (checkout moved aside, no link) blocks deploys and is
-#     undone then redone by the next setup, keeping what was written to shared/;
-#     the setup keeps the live commit, moves .env and a data directory to
-#     shared/, leaves the checkout in pre-release-checkout; a second setup does
-#     nothing
+#     changes nothing; a remote_path that links outside the layout is refused;
+#     the setup refuses a shared path that is a symbolic link or holds one that
+#     would lead elsewhere once moved (also one that comes back through a link
+#     in the checkout), another pm2 process running from the checkout, a git
+#     status that fails, and every path outside git that is not shared until
+#     it is confirmed with --leave-behind, whatever its name (an ignored
+#     directory the build makes too, holding production's data, is listed);
+#     a path the app writes while stopping undoes the setup; an unhealthy
+#     setup is undone, moving back what the release wrote
+#   - interruptions (the job killed by the pm2 test double): before the first
+#     stop (the marker exists already), at the start after the move and the
+#     switch, and after an undo restarted the checkout (newer writes kept);
+#     deploys refuse meanwhile; the next setup only undoes, with the shared
+#     paths and processes the interrupted run recorded, not today's deploy.json;
+#     an undo that cannot stop a process changes nothing (exit 30)
+#   - the setup: an abandoned release removed before the space check, the live
+#     commit kept, data/ moved (same inode) with every write, the confirmed
+#     paths left in pre-release-checkout; a second setup does nothing
+#   - run directories older than 30 days are deleted, except one an open
+#     offline recovery of any app names
 #   - a good deploy: the old version answers, unchanged and without an error,
 #     during the whole build (a probe polls it every 0.1 s); then one restart
 #     switches to the new release
@@ -164,9 +174,22 @@ on_box 'cat >/usr/local/bin/pm2 && chmod +x /usr/local/bin/pm2' <<'EOF'
 # else the real directory it is run from, and `restart` starts the process again from the
 # recorded directory; restart also starts a stopped process; stop keeps the entry with status
 # "stopped"; both fail for an unknown name. Every call is logged to calls.log.
+# Test hooks: kill-on "<command> <n>" kills the deploy job (as a host restart would) at the n-th
+# call of <command> from now, before that call does anything; fail-stop makes every stop fail.
 state=/tmp/fake-pm2
 mkdir -p "$state"
 printf '%s %s\n' "$(date +%s.%N)" "$*" >>"$state/calls.log"
+if [ -f "$state/kill-on" ]; then
+  read -r kill_command kill_count <"$state/kill-on"
+  if [ "$kill_command" = "$1" ]; then
+    if [ "$kill_count" -le 1 ]; then
+      rm -f "$state/kill-on"
+      pkill -KILL -f '[.]deploy/runs/.*/job[.]sh'
+      exit 137
+    fi
+    echo "$kill_command $((kill_count - 1))" >"$state/kill-on"
+  fi
+fi
 
 alive() {
   local pid stat
@@ -202,6 +225,7 @@ case $1 in
     launch "$2" ;;
   stop)
     known "$2"
+    [ ! -e "$state/fail-stop" ] || { echo "fake pm2: stop fails on purpose" >&2; exit 1; }
     terminate "$2" ;;
   save) ;;
   jlist)
@@ -267,6 +291,9 @@ EOF
 const fs = require("fs");
 fs.rmSync("built.txt", { force: true });
 if (fs.existsSync("fail-build")) { console.error("build fails on purpose"); process.exit(1); }
+// an ignored directory the build makes, which production also fills with data of its own
+fs.mkdirSync("uploads", { recursive: true });
+fs.writeFileSync("uploads/placeholder", "");
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
 fs.writeFileSync("built.txt", fs.readFileSync("status.txt", "utf8").trim());
 EOF
@@ -298,7 +325,7 @@ http.createServer((req, res) => {
 EOF
   echo 200 >status.txt
   echo A >version.txt
-  printf 'built.txt\nnode_modules\n.env\ndata\n' >.gitignore
+  printf 'built.txt\nnode_modules\n.env\ndata\nuploads\n' >.gitignore
   cat >deploy.json <<'EOF'
 {
   "name": "e2e-app",
@@ -335,77 +362,155 @@ EOF
   expect_deploy "setup: dry run" 0 --setup-releases --dry-run
   expect_log "setup: the dry run prints the setup plan" "Plan: set up releases for e2e-app"
   expect_equal "setup: the dry run changes nothing" "$(on_box 'test -L /srv/app || test -e /srv/app-deploy || echo plain')" plain
-  # A shared path must not be a symbolic link, nor hold one leading out of it: copied, it would point elsewhere.
+
+  # remote_path a link to an ordinary checkout elsewhere: neither set up nor plain.
+  on_box 'mv /srv/app /srv/app-real && ln -s /srv/app-real /srv/app'
+  expect_deploy "setup: remote_path linking to a checkout outside the layout refuses" 1 --setup-releases
+  expect_log "...and says why" "neither a plain checkout nor a link to a release in /srv/app-deploy/releases"
+  expect_deploy "deploy: remote_path linking to a checkout outside the layout refuses" 1
+  expect_log "...and says why" "is not a link to a release in /srv/app-deploy/releases"
+  on_box 'rm /srv/app && mv /srv/app-real /srv/app'
+
+  # A shared path must not be a symbolic link, nor hold one that would lead elsewhere once moved.
   on_box 'cd /srv/app && mv .env env.real && ln -s env.real .env'
   expect_deploy "setup: a shared path that is a symbolic link refuses" 10 --setup-releases
   expect_log "...and names it" "/srv/app/.env is a symbolic link"
   on_box 'cd /srv/app && rm .env && mv env.real .env'
   on_box 'ln -s ../version.txt /srv/app/data/version-link'
   expect_deploy "setup: a link leading out of a shared directory refuses" 10 --setup-releases
-  expect_log "...and names it" "/srv/app/data/version-link -> ../version.txt leads out of the shared path data"
+  expect_log "...and names it" "/srv/app/data/version-link -> ../version.txt leaves the shared path data"
   on_box 'rm /srv/app/data/version-link'
+  # data/asset resolves inside data/ only through alias -> data in the checkout; in shared/ there is no alias.
+  on_box 'cd /srv/app && ln -s data alias && echo x >data/file && ln -s ../alias/file data/asset'
+  expect_deploy "setup: a relative link that comes back into the shared directory through the checkout refuses" 10 --setup-releases
+  expect_log "...and names it" "/srv/app/data/asset -> ../alias/file leaves the shared path data"
+  on_box 'cd /srv/app && rm alias data/file data/asset'
   expect_equal "setup refusals: still the plain checkout" "$(on_box 'test -d /srv/app && ! test -L /srv/app && echo plain')" plain
 
-  # What the checkout holds outside git, neither shared nor made by the build, must be confirmed.
-  on_box 'echo "notes of the owner" >/srv/app/notes.md'
+  # Every pm2 process that runs from the app must be one the setup stops.
+  on_box 'echo /srv/app/worker >/tmp/fake-pm2/e2e-stray.cwd'
+  expect_deploy "setup: another pm2 process running from the checkout refuses" 10 --setup-releases
+  expect_log "...and names it" "pm2 runs 'e2e-stray' from /srv/app"
+  on_box 'rm /tmp/fake-pm2/e2e-stray.cwd'
+
+  # An inventory that fails is not an empty one.
+  on_box 'cp /srv/app/.git/index /tmp/index.good && echo broken >/srv/app/.git/index'
+  expect_deploy "setup: git status failing in the checkout refuses" 10 --setup-releases
+  expect_log "...and says so" "git status failed in /srv/app"
+  on_box 'cp /tmp/index.good /srv/app/.git/index'
+
+  # Everything outside git that is not shared must be confirmed, whatever its name: the build makes
+  # uploads/ too, but production also wrote a customer's file there.
+  on_box 'echo "notes of the owner" >/srv/app/notes.md && echo customer-photo >/srv/app/uploads/customer.jpg'
   reset_pm2_calls
-  expect_deploy "setup: an unconfirmed path outside git refuses" 10 --setup-releases
-  expect_log "...and lists it" "    notes.md"
-  expect_no_log "...but not the build output" "    built.txt"
-  expect_no_log "...nor the dependencies" "    node_modules"
-  expect_no_log "...nor the shared paths" "    data"
-  expect_log "...and prints the command that confirms it" "deploy --setup-releases --leave-behind notes.md"
-  expect_equal "...decided after the build, before anything was stopped" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
-  expect_equal "...and the release it built is removed" "$(releases)" 0
+  expect_deploy "setup: unconfirmed paths outside git refuse" 10 --setup-releases
+  expect_log "...and lists notes.md" "    notes.md"
+  expect_log "...and uploads, although the build makes a directory of that name too" "    uploads"
+  expect_log "...and the build output, which is not assumed disposable" "    built.txt"
+  expect_log "...and the dependencies" "    node_modules"
+  expect_no_log "...but not the shared paths" "    data"
+  expect_log "...and prints the command that confirms them" "deploy --setup-releases --leave-behind"
+  expect_equal "...decided before anything was built or stopped" \
+    "$(pm2_call_count stop)$(pm2_call_count restart)/$(on_box 'ls /srv/app-deploy/releases 2>/dev/null | wc -l' | tr -d ' ')" "00/0"
+  local LB=(--leave-behind notes.md --leave-behind uploads --leave-behind built.txt --leave-behind node_modules)
 
   # Checked again once stopped: a path the app writes while stopping is caught, and the setup undone.
   on_box 'touch /srv/app/write-on-stop'
-  expect_deploy "setup: a path written while stopping: undone" 20 --setup-releases --leave-behind notes.md --leave-behind write-on-stop
+  expect_deploy "setup: a path written while stopping: undone" 20 --setup-releases "${LB[@]}" --leave-behind write-on-stop
   expect_log "...and lists it" "    late.log"
-  expect_equal "...the plain checkout serves again" "$(on_box 'test -d /srv/app && ! test -L /srv/app && echo plain')/$(body)" "plain/A s1"
+  expect_equal "...the plain checkout serves again, with its shared paths" \
+    "$(on_box 'test -d /srv/app && ! test -L /srv/app && test -f /srv/app/.env && test -d /srv/app/data && echo plain')/$(body)" "plain/A s1"
   on_box 'rm /srv/app/write-on-stop /srv/app/late.log'
 
   # A setup whose release does not come up healthy is undone, keeping what the release wrote meanwhile.
   on_box 'echo FAIL_IN_RELEASE=1 >>/srv/app/.env'
-  expect_deploy "setup with an unhealthy release: undone" 20 --setup-releases --leave-behind notes.md
+  expect_deploy "setup with an unhealthy release: undone" 20 --setup-releases "${LB[@]}"
   expect_log "setup undone: says so" "UNDONE: e2e-app runs from the plain checkout"
   expect_equal "setup undone: /srv/app is the plain checkout again" "$(on_box 'test -d /srv/app && ! test -L /srv/app && git -C /srv/app rev-parse HEAD')" "$A"
   expect_equal "setup undone: no release, no old checkout aside, no marker" \
     "$(on_box 'ls /srv/app-deploy/releases | wc -l; test -e /srv/app-deploy/pre-release-checkout && echo aside; test -e /srv/app-deploy/setup-switching && echo marker' | tr -d ' ' | paste -sd' ' -)" 0
+  expect_equal "setup undone: shared/ holds nothing; everything moved back" "$(on_box 'ls -A /srv/app-deploy/shared | wc -l' | tr -d ' ')" 0
   expect_equal "setup undone: what the release wrote after the switch is in the checkout" \
     "$(on_box 'grep -c "written by the failed release" /srv/app/data/notes.txt')" 1
   expect_equal "setup undone: the app answers" "$(body)" "A s1"
-  on_box 'sed -i "/FAIL_IN_RELEASE/d" /srv/app/.env'
 
-  # A setup interrupted during its switch: stopped, final copy made, marker written, checkout moved aside,
-  # then the host went down before the link existed; the app wrote to shared/ in between.
-  on_box 'echo "written before the setup" >>/srv/app/data/notes.txt'
-  on_box 'pm2 stop e2e-web && rm -rf /srv/app-deploy/shared/data /srv/app-deploy/shared/.env &&
-    cp -a /srv/app/data /srv/app/.env /srv/app-deploy/shared/ && echo interrupted-run >/srv/app-deploy/setup-switching &&
-    mv -T /srv/app /srv/app-deploy/pre-release-checkout && echo "written after the switch" >>/srv/app-deploy/shared/data/notes.txt'
+  # The same, but the job dies after the undo restarted the checkout (at its pm2 save), before it
+  # deleted the marker. The app then writes to the checkout; the next undo must keep that.
+  on_box 'echo "save 2" >/tmp/fake-pm2/kill-on'
+  expect_deploy "setup, unhealthy, interrupted after its undo restarted the checkout" 99 --setup-releases "${LB[@]}"
+  expect_equal "...the marker stays, the checkout serves" "$(on_box 'test -d /srv/app-deploy/setup-switching && echo marker')/$(body)" "marker/A s1"
+  on_box 'echo "written after the undo restarted" >>/srv/app/data/notes.txt && sed -i "/FAIL_IN_RELEASE/d" /srv/app/.env'
   expect_deploy "interrupted setup: a deploy refuses on the Mac" 1
-  expect_log "...and names the run" "the setup of run interrupted-run on box was interrupted during its switch"
+  expect_log "...and says how to undo it" "was interrupted. Undo it with: deploy --setup-releases"
   expect_deploy "interrupted setup: the setup's dry run" 0 --setup-releases --dry-run
-  expect_log "...says it undoes it first" "was INTERRUPTED during its switch (/srv/app: missing)"
+  expect_log "...says it only undoes" "This run only undoes it."
+  expect_deploy "interrupted setup: the next setup only undoes it" 20 --setup-releases "${LB[@]}"
+  expect_log "...and says to run it again" "Run deploy --setup-releases again to set up."
+  expect_equal "...every write is in the checkout (both failed releases', and the one after the undo)" \
+    "$(on_box 'grep -c "written by the failed release" /srv/app/data/notes.txt; grep -c "written after the undo restarted" /srv/app/data/notes.txt' | paste -sd' ' -)" "2 1"
+  expect_equal "...plain checkout, no marker, no release" \
+    "$(on_box 'test -L /srv/app && echo link; test -e /srv/app-deploy/setup-switching && echo marker; ls /srv/app-deploy/releases | wc -l' | tr -d ' ' | paste -sd' ' -)/$(body)" "0/A s1"
+
+  # Interrupted after the marker, before anything stopped: the next setup's undo restarts nothing it needs to fix.
+  on_box 'echo "stop 1" >/tmp/fake-pm2/kill-on'
+  expect_deploy "setup interrupted at its first stop" 99 --setup-releases "${LB[@]}"
+  expect_equal "...the marker was written before the outage began" "$(on_box 'grep -c e2e-app /srv/app-deploy/setup-switching/run')" 1
+  expect_equal "...the app still serves from the checkout" "$(body)" "A s1"
+  expect_deploy "...the next setup undoes it" 20 --setup-releases "${LB[@]}"
+  expect_equal "...plain checkout serving, no marker, no release" \
+    "$(on_box 'test -L /srv/app && echo link; test -e /srv/app-deploy/setup-switching && echo marker; ls /srv/app-deploy/releases | wc -l' | tr -d ' ' | paste -sd' ' -)/$(body)" "0/A s1"
+
+  # Interrupted after the move and the switch, at the start: the app is down, its state in shared/.
+  on_box 'echo "written before the setup" >>/srv/app/data/notes.txt'
+  on_box 'echo "restart 1" >/tmp/fake-pm2/kill-on'
+  expect_deploy "setup interrupted at its start" 99 --setup-releases "${LB[@]}"
+  expect_equal "...the checkout is aside, the link in place, data/ moved (no copy left behind)" \
+    "$(on_box 'test -L /srv/app && test -d /srv/app-deploy/pre-release-checkout && test -d /srv/app-deploy/shared/data && ! test -e /srv/app-deploy/pre-release-checkout/data && echo moved')" moved
+  on_box 'echo "written to shared/ after the switch" >>/srv/app-deploy/shared/data/notes.txt'
+  # An undo that cannot establish that every process stopped changes nothing.
+  on_box 'touch /tmp/fake-pm2/fail-stop'
+  expect_deploy "undo when a process cannot be stopped: changes nothing" 30 --setup-releases "${LB[@]}"
+  expect_log "...says so" "UNDO STOPPED before changing anything"
+  expect_equal "...link, data and marker as they were" \
+    "$(on_box 'test -L /srv/app && test -d /srv/app-deploy/shared/data && test -d /srv/app-deploy/setup-switching && test -d /srv/app-deploy/pre-release-checkout && echo unchanged')" unchanged
+  on_box 'rm /tmp/fake-pm2/fail-stop'
+  # The undo uses what the interrupted run recorded, not today's deploy.json: here data/ is no longer
+  # shared and uploads/ is. Undone with today's, data/ would stay in shared/ and uploads/ would be emptied.
+  jq '.shared = [".env", "uploads"]' deploy.json >deploy.tmp && mv deploy.tmp deploy.json && commit_and_push "B2: other shared paths"
+  expect_deploy "undo after deploy.json changed: uses what the interrupted run recorded" 20 --setup-releases
+  expect_log "...says so" "using the configuration run"
+  expect_equal "...data/ is back in the checkout with every write" \
+    "$(on_box 'grep -c -e "written before the setup" -e "written to shared/ after the switch" /srv/app/data/notes.txt')" 2
+  expect_equal "...uploads/ untouched" "$(on_box 'cat /srv/app/uploads/customer.jpg')" customer-photo
+  expect_equal "...shared/ holds nothing" "$(on_box 'ls -A /srv/app-deploy/shared | wc -l' | tr -d ' ')" 0
+  git revert --no-edit HEAD >/dev/null && git push -q origin main
+  B=$(git rev-parse HEAD) # the same tree as B
+
+  # ----- the setup, start to end. A release an earlier setup left half built is removed before the space check.
+  on_box 'mkdir -p /srv/app-deploy/releases/abandoned-build && echo partial >/srv/app-deploy/releases/abandoned-build/file'
+  local data_inode
+  data_inode=$(on_box 'stat -c %i /srv/app/data')
   reset_pm2_calls
-  expect_deploy "interrupted setup: the setup finishes the undo, then sets up" 0 --setup-releases --leave-behind notes.md
-  expect_log "...says so" "was interrupted during its switch: undoing it first"
+  expect_deploy "setup" 0 --setup-releases "${LB[@]}"
+  expect_equal "setup: the abandoned release was removed before the free space was measured" \
+    "$(awk '/removed the old release abandoned-build/ { r = NR } /MiB free/ { f = NR } END { print (r && f && r < f) ? "yes" : "no" }' "$WORK/last.log")" yes
   expect_equal "setup: /srv/app links to a release" "$(on_box 'readlink /srv/app | sed "s|/releases/.*|/releases/|"')" /srv/app-deploy/releases/
   expect_equal "setup: the marker is gone" "$(on_box 'test -e /srv/app-deploy/setup-switching && echo marker || echo none')" none
   expect_equal "setup: the live commit is kept" "$(live)" "$A"
   expect_equal "setup: the app answers from the release, with the shared .env" "$(body)" "A s1"
   expect_equal "setup: .env is a link to shared/" "$(on_box 'readlink "$(readlink /srv/app)/.env"')" /srv/app-deploy/shared/.env
-  expect_equal "setup: what the app wrote before the interrupted switch is in shared/" \
-    "$(on_box 'grep -c "written before the setup" /srv/app-deploy/shared/data/notes.txt')" 1
-  expect_equal "setup: ...and what it wrote to shared/ after that switch" \
-    "$(on_box 'grep -c "written after the switch" /srv/app-deploy/shared/data/notes.txt')" 1
-  expect_equal "setup: the app's start log carries on in shared/ (a start, three undos, this one)" "$(starts)" 5
+  expect_equal "setup: data/ was moved to shared/, not copied (the same inode)" "$(on_box 'stat -c %i /srv/app-deploy/shared/data')" "$data_inode"
+  expect_equal "setup: every write of the interrupted setups is in shared/" \
+    "$(on_box 'grep -c -e "written by the failed release" -e "written after the undo restarted" -e "written before the setup" -e "written to shared/ after the switch" /srv/app-deploy/shared/data/notes.txt')" 5
   expect_equal "setup: the old checkout is kept aside" "$(on_box 'git -C /srv/app-deploy/pre-release-checkout rev-parse HEAD')" "$A"
-  expect_equal "setup: the confirmed path stays there" "$(on_box 'cat /srv/app-deploy/pre-release-checkout/notes.md')" "notes of the owner"
-  expect_log "setup: names what was left behind" "Left behind in /srv/app-deploy/pre-release-checkout, as confirmed: notes.md"
+  expect_equal "setup: the confirmed paths stay there" \
+    "$(on_box 'cat /srv/app-deploy/pre-release-checkout/notes.md /srv/app-deploy/pre-release-checkout/uploads/customer.jpg' | paste -sd' ' -)" "notes of the owner customer-photo"
+  expect_log "setup: names what was left behind" "Left behind in /srv/app-deploy/pre-release-checkout, as confirmed: notes.md uploads built.txt node_modules"
   expect_log "setup: says how to delete the old checkout" "rm -rf /srv/app-deploy/pre-release-checkout"
-  expect_equal "setup: the undo's stop and start, then the setup's" "$(pm2_call_count stop)/$(pm2_call_count restart)" "2/2"
+  expect_equal "setup: one stop, one start" "$(pm2_call_count stop)/$(pm2_call_count restart)" "1/1"
   expect_equal "setup: pm2 still records the path of the link" "$(on_box 'cat /tmp/fake-pm2/e2e-web.cwd')" /srv/app
+  local starts_after_setup
+  starts_after_setup=$(starts)
   expect_deploy "setup a second time: nothing to do" 0 --setup-releases
   expect_log "setup a second time: says so" "set up already"
 
@@ -427,7 +532,7 @@ EOF
   expect_equal "good deploy: the probe polled through the whole build (30 polls or more)" "$([ "$before_restart" -ge 30 ] && echo yes || echo "no: $before_restart")" yes
   expect_equal "good deploy: after the restart the probe sees the new version" "$(on_box 'tail -n 1 /tmp/probe.log | cut -d" " -f2-')" "B s1 200"
   expect_equal "good deploy: two releases (the live one and the one before it)" "$(releases)" 2
-  expect_equal "good deploy: the shared data carried over" "$(starts)" 6
+  expect_equal "good deploy: the shared data carried over (one more start)" "$(starts)" "$((starts_after_setup + 1))"
 
   # An OFFLINE_SCHEMA_DIR in the remote user's environment must not turn the offline path on for an app that did not opt in.
   E2E_DOCKER_ARGS='-e OFFLINE_SCHEMA_DIR=.' expect_deploy "online app with OFFLINE_SCHEMA_DIR exported on the host" 0
@@ -488,7 +593,13 @@ EOF
   # ----- retention: the live release and the one before it
   local E E_RELEASE
   E=$(git rev-parse HEAD)
+  # Old run directories go, except one that an open offline recovery (of any app) needs.
+  on_box 'mkdir -p ~/.deploy/runs/old-recovering ~/.deploy/runs/old-done && touch -d 2020-01-01 ~/.deploy/runs/old-recovering ~/.deploy/runs/old-done &&
+    echo old-recovering >~/.deploy/state/other-app.recovery'
   expect_deploy "deploy E" 0
+  expect_equal "run retention: an old run an open recovery names is kept, another old one deleted" \
+    "$(on_box 'ls -d ~/.deploy/runs/old-*' | xargs -n1 basename | paste -sd' ' -)" old-recovering
+  on_box 'rm -rf ~/.deploy/state/other-app.recovery ~/.deploy/runs/old-recovering'
   E_RELEASE=$(on_box 'readlink /srv/app')
   echo F >version.txt && commit_and_push "F"
   expect_deploy "deploy F" 0
@@ -710,7 +821,7 @@ EOF
   on_box 'cd /srv/offapp && cp .env /root/env.good && npm ci --silent --no-audit --no-fund && npx prisma migrate deploy >/dev/null && npm run build --silent && pm2 start --name e2e-off'
   live_off() { on_box 'git -C /srv/offapp rev-parse HEAD'; }
   expect_equal "offline app: starts healthy on the initial schema" "$(http_code http://127.0.0.1:4125/)" 200
-  expect_deploy "offline app: setup of the releases" 0 --setup-releases
+  expect_deploy "offline app: setup of the releases" 0 --setup-releases --leave-behind built.txt --leave-behind node_modules
   expect_equal "offline app: .env is shared" "$(on_box 'readlink "$(readlink /srv/offapp)/.env"')" /srv/offapp-deploy/shared/.env
   expect_equal "offline app: healthy after the setup" "$(http_code http://127.0.0.1:4125/)" 200
   # The .env every release reads; edited here, never through the link (sed -i would replace the link).

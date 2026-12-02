@@ -62,7 +62,8 @@ What happens:
 
 Ctrl-C, a sleeping laptop or a dropped connection only detaches your
 terminal; the job finishes on the VPS. Each run keeps its job script, log and
-exit code in `~/.deploy/runs/<run-id>/` on the VPS (kept 30 days), and
+exit code in `~/.deploy/runs/<run-id>/` on the VPS (kept 30 days, or as long as an
+open offline recovery names the run, since its `job.sh --recover` lives there), and
 `~/.deploy/history.tsv` lists every run and its outcome.
 
 ### Exit codes
@@ -73,7 +74,7 @@ exit code in `~/.deploy/runs/<run-id>/` on the VPS (kept 30 days), and
 | 1 | refused on the Mac (unpushed commits, bad config, failed security check, failed static build); nothing changed |
 | 10 | refused on the VPS (production moved since the plan, fetch failed, ...); nothing changed |
 | 11 | another deploy of this app is running; nothing changed |
-| 20 | the deploy failed and production is on the previous version: after a failed build or migration the live version (never restarted) passed its health check; a failure after the switch was rolled back and the previous version is healthy (offline migrations: the database was restored too). `--setup-releases`: the setup failed and the plain checkout serves as before |
+| 20 | the deploy failed and production is on the previous version: after a failed build or migration the live version (never restarted) passed its health check; a failure after the switch was rolled back and the previous version is healthy (offline migrations: the database was restored too). `--setup-releases`: the setup failed, or an interrupted setup was undone, and the plain checkout serves as before |
 | 30 | the deploy failed **and** the rollback failed; production may be down. With offline migrations also: the database restore failed and nothing was started on purpose (see "When the restore fails") |
 | 40 | lost the connection (or Ctrl-C); the deploy keeps running on the VPS |
 | 99 | the remote job ended unexpectedly; read its log |
@@ -178,7 +179,7 @@ in it depends on the link.
 1. **Preflight**, changing nothing: no offline release is waiting for its
    recovery (`~/.deploy/state/<name>.recovery`; this holds for every release,
    offline or not, so none can remove the release a recovery goes back to); no
-   setup was interrupted during its switch; `remote_path` is a link to a
+   setup was interrupted (its marker exists); `remote_path` is a link to a
    release; every shared path exists in `shared/` and is still a link in the
    live release; pm2 restarts every process from `remote_path` (below); free
    space for one more release the size of the live one, plus 2 GiB.
@@ -240,46 +241,71 @@ A setting takes effect at the next restart, as before.
 
 Moves a plain checkout to this layout, keeping the commit that is live (no new
 code ships, so there are no security checks). Needs `shared` in `deploy.json`
-on `origin/main`. `--dry-run` prints the plan. On the host, under the app's lock:
+on `origin/main`. `--dry-run` prints the plan. The shared paths are the app's
+writable state, so the setup **moves** them (one rename each, never a copy): at
+every moment each exists once, in the checkout or in `shared/`. On the host,
+under the app's lock:
 
-1. Checks: no offline recovery is open; `remote_path` is a plain checkout on
-   the live commit with an origin; every shared path exists in it and is not a
-   symbolic link, nor holds one that leads out of it (relative) or into the
-   checkout (absolute), since a copy of such a link would point elsewhere; pm2
-   runs every process from it; free space.
-2. Creates `<remote_path>-deploy/`: `repo.git` (bare, the checkout's origin),
-   fetches the live commit, copies the shared paths to `shared/`.
-3. Builds the release (worktree, shared paths linked, `npm ci`, build, no
-   migrations) while the checkout keeps serving. A failure removes it (exit 20).
-4. **What the release would not have.** Every path `git status` shows in the
-   checkout (untracked, ignored, or a changed tracked file) that is not a
-   shared path and that the freshly built release does not show too (so not
-   `node_modules`, `.next` and other build output) must be named with
-   `--leave-behind <path>`: it stays in the old checkout and the release runs
-   without it. Otherwise the setup refuses (exit 10, nothing changed), lists
-   them and prints the command with every `--leave-behind`. Data the app needs
-   or writes (a SQLite file, uploads) belongs in `shared` instead.
-5. The switch: `pm2 stop` every process; step 4 again (the app may have written
-   new paths); copy the shared paths again, so what the app wrote until it
-   stopped is kept. From here `shared/` holds the only current copy, marked by
-   `<remote_path>-deploy/setup-switching`. Move the checkout to
+1. Checks, changing nothing: no offline recovery is open; `remote_path` is a
+   plain checkout on the live commit with an origin (a link to anything but a
+   release of this layout is refused); every shared path exists in it, is not
+   a symbolic link nor reached through one, and holds no link that would lead
+   elsewhere once moved (one resolving into the checkout or
+   `<remote_path>-deploy` outside the shared path, or a relative one whose
+   text leaves the shared path, even if it comes back through another link);
+   pm2 runs every process from it, and no pm2 process runs from the checkout
+   that `deploy.json` does not list.
+2. **What stays behind.** Every path `git status` shows in the checkout
+   (untracked, ignored, or a changed tracked file) that is not a shared path
+   must be named with `--leave-behind <path>`: it stays in the old checkout
+   and the release runs without it. That includes `node_modules` and build
+   output: nothing is assumed rebuilt because of its name, since a directory
+   the build makes (`public/uploads/`) may also hold what production wrote.
+   Otherwise the setup refuses (exit 10, nothing changed), lists each path
+   with its size and prints the command with every `--leave-behind`. Data the
+   app needs or writes (a SQLite file, uploads) belongs in `shared` instead.
+   If `git status` (or any listing) fails, the setup refuses.
+3. Creates `<remote_path>-deploy/` (`repo.git`, bare, the checkout's origin),
+   removes any release an earlier setup left (before measuring free space),
+   checks the space, fetches the live commit and builds the release
+   (worktree, shared paths linked, `npm ci`, build, no migrations) while the
+   checkout serves. The build reads the shared paths through the links
+   `shared/<path>` -> `<remote_path>/<path>`; a failure removes the release.
+4. Removes those build links and writes the marker
+   `<remote_path>-deploy/setup-switching/` (written whole, then renamed into
+   place, and synced): this run's id, release, shared paths, processes and
+   health URL. From here any failure, and any later
+   `deploy --setup-releases`, undoes the setup with what the marker recorded,
+   whatever `deploy.json` says by then.
+5. The switch: `pm2 stop` every process, then check that every pm2 process
+   running from `remote_path` or `<remote_path>-deploy` is stopped; checks 1
+   and 2 again (the app may have written new paths while stopping); move each
+   shared path into `shared/`; move the checkout to
    `<remote_path>-deploy/pre-release-checkout`; link `remote_path` to the
-   release; `pm2 restart`; `pm2 save`. The interruption is a stop and a start.
-6. Health check. Healthy: the marker is deleted. Not healthy, or any step of
-   the switch failed: stop, remove the link, move the checkout back, and,
-   when the marker exists, copy the shared paths from `shared/` back into it
-   (whatever the new release wrote meanwhile is kept), restart it, health
-   check, delete the marker (exit 20; 30 if that fails too, and the marker stays).
+   release; check that every link inside the shared paths still leads where
+   it led in the checkout; `pm2 restart`; `pm2 save`. The interruption is a
+   stop and a start.
+6. Health check. Healthy: the marker is deleted (exit 0).
 
-Before the switch a setup never modifies the checkout, so a run that ends
-there is simply started over. A run interrupted during its switch (the host
-restarts, the job is killed) leaves the marker, and `remote_path` may then be
-missing or point at the release: every `deploy` refuses on the Mac and names
-the run, and the next `deploy --setup-releases` first does the undo above from
-whatever state it finds, then sets up again. Running it on an app that is set
-up does nothing. It prints the command to delete the old checkout and deletes
-nothing itself. pm2 keeps its recorded directory (the same path, now a link),
-so existing processes need no change.
+**The undo** (a failure after step 4, or the next `deploy --setup-releases`
+after an interruption): stop every recorded process and check that every pm2
+process running from the app is stopped, or change nothing (exit 30); remove
+the link, move the checkout back and every shared path back into it from
+wherever it is; start; health check; delete the marker and the release
+(exit 20). Each step looks where things are, so an undo interrupted at any
+point simply runs again, and nothing is ever overwritten: a state it cannot
+explain (a shared path in both places, a release whose shared link was
+replaced by a file) stops it with exit 30 and the marker in place.
+
+While the marker exists every `deploy` refuses on the Mac and names the run,
+and `deploy --setup-releases` only undoes (exit 20, or 30); run it again to
+set up, with the `deploy.json` of the time. Before step 4 a setup changes
+nothing that matters, so a run that ends there is simply started over.
+Running it on an app that is set up does nothing. It prints the command to
+delete the old checkout and deletes nothing itself. pm2 keeps its recorded
+directory (the same path, now a link), so existing processes need no change.
+All moves are renames, so the checkout, its shared paths and
+`<remote_path>-deploy` must be on one file system (checked).
 
 The shared paths of the node apps on `sontiac` (read from the host on Dec 1, 2026):
 
@@ -439,7 +465,8 @@ records the failed run as `restore-failed`; the recovery's exit code lands in
 - `bin/deploy`: the command (bash, also runs on macOS's bash 3.2).
 - `lib/validate-config.jq`: the `deploy.json` checks.
 - `lib/remote/`: the job that runs on the VPS; `common.sh` plus one file per type. `node-app.sh` holds the release layout and `--setup-releases`; `node-app-offline.sh` is appended after it only for apps with an offline process.
-- `test/e2e.sh`: end-to-end test against a Docker container standing in for the VPS (the setup and its undo, the old version answering during a whole build, the switch, failed build, failed health check and rollback without a rebuild, retention, refusals, lock, static site, and the offline-migrations scenarios against a real PostgreSQL 16 and Prisma). Run it after changing the tool; it never touches the real VPS. `E2E_SCENARIOS=legacy|offline` runs one half. The header of the file says what it does and does not cover.
+- `test/unit.sh`: unit tests of remote job functions that need no host (online migrations once per directory, the checkout inventory failing closed, run retention). Needs bash 4.4+ (Homebrew bash on macOS).
+- `test/e2e.sh`: end-to-end test against a Docker container standing in for the VPS (the setup, its undo and its interruptions, the old version answering during a whole build, the switch, failed build, failed health check and rollback without a rebuild, retention, refusals, lock, static site, and the offline-migrations scenarios against a real PostgreSQL 16 and Prisma). Run it after changing the tool; it never touches the real VPS. `E2E_SCENARIOS=legacy|offline` runs one half. The header of the file says what it does and does not cover.
 
 The reusable GitHub Actions workflows this repository used to hold
 (`node-app.yml`, `static-site.yml`) were removed on Nov 9, 2026; they are in

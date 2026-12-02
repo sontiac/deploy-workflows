@@ -35,9 +35,9 @@ REPO_DIR="$APP_HOME/repo.git"
 RELEASES_DIR="$APP_HOME/releases"
 SHARED_DIR="$APP_HOME/shared"
 LEGACY_CHECKOUT="$APP_HOME/pre-release-checkout" # where --setup-releases leaves the old checkout
-# Exists from the moment a setup's final copy made shared/ the only current copy of the shared paths
-# until that setup ended healthy or was undone. Holds the run id. While it exists, a deploy refuses
-# and the next --setup-releases first finishes undoing that setup.
+# A directory that exists from just before a setup stops the app until that setup ended healthy or
+# was undone; it records what an undo needs (see "deploy --setup-releases" below). While it exists,
+# a deploy refuses and the next --setup-releases undoes that setup.
 SETUP_MARKER="$APP_HOME/setup-switching"
 NEW_RELEASE="$RELEASES_DIR/$RUN_ID"               # the release this run builds
 SPACE_MARGIN_KB=$((2 * 1024 * 1024))              # free space kept beyond the size of a release
@@ -122,12 +122,13 @@ create_release() {
 # Online migrations of the new release, once per prisma_schema_dir, after every process built: the
 # database only changes for a release that is ready to go live.
 run_online_migrations() {
-  local i dir done_dirs=" "
+  local i dir
+  local -A done_dirs=()
   for i in "${!PROC_NAMES[@]}"; do
     dir=${PROC_PRISMA[$i]}
     [ -n "$dir" ] || continue
-    [[ $done_dirs != *" $dir "* ]] || continue
-    done_dirs+="$dir "
+    [ -z "${done_dirs[$dir]:-}" ] || continue
+    done_dirs[$dir]=1
     section "prisma migrate deploy (in $dir of the new release; the live version keeps serving)"
     (cd "$NEW_RELEASE/$dir" && npx prisma migrate deploy) || return 1
   done
@@ -250,7 +251,7 @@ release_preflight() {
   section "preflight: release layout"
   check_open_recovery || return 1
   if [ -e "$SETUP_MARKER" ]; then
-    log "PREFLIGHT: the setup of run $(cat "$SETUP_MARKER" 2>/dev/null) was interrupted during its switch. Finish it first: deploy --setup-releases"
+    log "PREFLIGHT: the setup of run $(cat "$SETUP_MARKER/run" 2>/dev/null) was interrupted during its switch. Undo it first: deploy --setup-releases"
     return 1
   fi
   if ! LIVE_RELEASE=$(current_release); then
@@ -385,154 +386,442 @@ job_main() {
 }
 
 # ---------------------------------------------------------------- deploy --setup-releases
+#
+# Moves a plain checkout to the release layout, once, keeping the live commit. The shared paths are
+# the app's writable state, so they are MOVED (one rename each), never copied: at every moment each
+# has exactly one copy, in the checkout or in $SHARED_DIR, and an undo moves back whatever is where.
+#
+#   1. Checks and the build, while the checkout serves; nothing of it changes. The build reaches the
+#      shared paths through its usual links and the links shared/<path> -> <checkout>/<path>.
+#   2. Those build links are removed and $SETUP_MARKER is written, durably, with what an undo needs:
+#      the release, the shared paths, the processes and the health URL of this run.
+#   3. The outage: stop every process and verify that every pm2 process running from the app's
+#      directories is stopped (none changed before that); the checks again; move the shared paths into
+#      shared/, the checkout aside; link the release; verify the links inside the shared paths still
+#      lead where they led; start; health check; delete the marker.
+#
+# A failure in 3 undoes the setup. So does the next --setup-releases after an interruption anywhere
+# from 2 on: it reads the marker, not today's deploy.json, and only undoes (exit 20), so that a setup
+# with today's configuration starts from a known state. Every step of the undo checks where things
+# are, so an undo interrupted at any point can be run again.
 
-# Copies the shared paths from the plain checkout at <app> into $SHARED_DIR, replacing what is there.
-copy_shared_from_checkout() {
-  local path
+# True when path $1 is $2 or inside it.
+inside() { [ "$1" = "$2" ] || [[ $1 == "$2"/* ]]; }
+
+# Writes its arguments to file $1, NUL-terminated.
+write_list() {
+  local file=$1
+  shift
+  : >"$file" || return 1
+  [ $# -eq 0 ] || printf '%s\0' "$@" >"$file"
+}
+
+# Prints "<name>\0<status>\0" for every pm2 process whose directory or script is one of the given
+# paths or inside one. Fails when pm2's list cannot be read or parsed.
+pm2_processes_in() {
+  local list
+  list=$(pm2 jlist) || return 1
+  node -e '
+    let input = "";
+    process.stdin.on("data", (chunk) => (input += chunk)).on("end", () => {
+      const list = JSON.parse(input);
+      if (!Array.isArray(list)) throw new Error("pm2 jlist did not print a list");
+      const roots = process.argv.slice(1);
+      const under = (p) => typeof p === "string" && roots.some((r) => p === r || p.startsWith(r + "/"));
+      for (const proc of list) {
+        const env = proc.pm2_env || {};
+        if (under(env.pm_cwd) || under(env.pm_exec_path)) process.stdout.write(`${proc.name}\0${env.status}\0`);
+      }
+    });' "$@" <<<"$list"
+}
+
+# Every pm2 process that runs from the app's directories (<app>, what it resolves to, <app>-deploy)
+# must be one of PROC_NAMES: another would go on writing while the state moves. With "stopped",
+# each of them must be stopped too. Fails closed when pm2's list cannot be read.
+check_app_processes() {
+  local want=${1:-} real tmp name status bad=0
+  local -A listed=()
+  for name in "${PROC_NAMES[@]}"; do listed[$name]=1; done
+  real=$(realpath -m -- "$REMOTE_PATH") && tmp=$(mktemp) || { log "could not resolve $REMOTE_PATH"; return 1; }
+  if ! pm2_processes_in "$REMOTE_PATH" "$real" "$APP_HOME" >"$tmp"; then
+    rm -f "$tmp"
+    log "could not read pm2's process list"
+    return 1
+  fi
+  while IFS= read -r -d '' name && IFS= read -r -d '' status; do
+    if [ -z "$name" ] || [ -z "${listed[$name]:-}" ]; then
+      log "pm2 runs '$name' from $REMOTE_PATH or $APP_HOME, but it is not one of this app's processes (${PROC_NAMES[*]}):"
+      log "    it would go on running through the switch. List it in deploy.json's processes, or remove it: pm2 delete $name; pm2 save"
+      bad=1
+    elif [ "$want" = stopped ] && [ "$status" != stopped ]; then
+      log "$name is $status, expected stopped"
+      bad=1
+    fi
+  done <"$tmp"
+  rm -f "$tmp"
+  return "$bad"
+}
+
+# The marker: a directory written whole under another name, then renamed into place, so it is
+# either complete or absent. Lists are NUL-separated.
+write_setup_marker() {
+  local tmp="$APP_HOME/.setup-switching-$RUN_ID"
+  rm -rf -- "$tmp"
+  if mkdir -- "$tmp" &&
+    printf '%s\n' "$RUN_ID" >"$tmp/run" &&
+    printf '%s\n' "$NEW_RELEASE" >"$tmp/release" &&
+    printf '%s\n' "$HEALTH_URL" >"$tmp/health-url" &&
+    write_list "$tmp/shared" "${SHARED_PATHS[@]}" &&
+    write_list "$tmp/proc-names" "${PROC_NAMES[@]}" &&
+    write_list "$tmp/proc-dirs" "${PROC_DIRS[@]}" &&
+    write_list "$tmp/proc-ports" "${PROC_PORTS[@]}" &&
+    sync -- "$tmp"/* "$tmp" &&
+    mv -T -- "$tmp" "$SETUP_MARKER" &&
+    sync -- "$APP_HOME"; then
+    log "wrote $SETUP_MARKER (what an undo of this run needs)"
+    return 0
+  fi
+  log "could not write $SETUP_MARKER"
+  # Nothing was stopped yet, so the marker must not stay half-trusted.
+  rm -rf -- "$tmp" "$SETUP_MARKER"
+  return 1
+}
+
+# Renamed away first, so an interruption never leaves half a marker.
+remove_setup_marker() {
+  local gone="$APP_HOME/.setup-switching-$RUN_ID-done"
+  rm -rf -- "$gone" && mv -T -- "$SETUP_MARKER" "$gone" || return 1
+  sync -- "$APP_HOME" || log "WARNING: could not sync $APP_HOME after retiring the marker"
+  rm -rf -- "$gone" || log "WARNING: could not delete $gone (the marker, already retired)"
+}
+
+# Replaces this run's configuration with the interrupted run's, from its marker: the processes, the
+# shared paths and the health URL that run moved and stopped. Sets MARKER_RUN and MARKER_RELEASE.
+load_setup_marker() {
+  local f
+  if [ ! -d "$SETUP_MARKER" ] || [ -L "$SETUP_MARKER" ]; then
+    log "$SETUP_MARKER is not a marker directory written by this tool"
+    return 1
+  fi
+  for f in run release health-url shared proc-names proc-dirs proc-ports; do
+    [ -f "$SETUP_MARKER/$f" ] || { log "$SETUP_MARKER/$f is missing"; return 1; }
+  done
+  MARKER_RUN=$(<"$SETUP_MARKER/run") && MARKER_RELEASE=$(<"$SETUP_MARKER/release") &&
+    HEALTH_URL=$(<"$SETUP_MARKER/health-url") &&
+    mapfile -d '' -t SHARED_PATHS <"$SETUP_MARKER/shared" &&
+    mapfile -d '' -t PROC_NAMES <"$SETUP_MARKER/proc-names" &&
+    mapfile -d '' -t PROC_DIRS <"$SETUP_MARKER/proc-dirs" &&
+    mapfile -d '' -t PROC_PORTS <"$SETUP_MARKER/proc-ports" || { log "could not read $SETUP_MARKER"; return 1; }
+  if [ "${#PROC_NAMES[@]}" -eq 0 ] || [ "${#PROC_DIRS[@]}" -ne "${#PROC_NAMES[@]}" ] ||
+    [ "${#PROC_PORTS[@]}" -ne "${#PROC_NAMES[@]}" ] || [ -z "$MARKER_RUN" ] ||
+    [[ $MARKER_RELEASE != "$RELEASES_DIR"/* ]] || [[ ${MARKER_RELEASE#"$RELEASES_DIR"/} == */* ]]; then
+    log "$SETUP_MARKER is not well formed"
+    return 1
+  fi
+  log "using the configuration run $MARKER_RUN recorded: processes ${PROC_NAMES[*]}; shared ${SHARED_PATHS[*]:-(none)}; health $HEALTH_URL"
+}
+
+# For the build only: shared/<path> -> <checkout>/<path>, so the release reads the live settings
+# through its usual links without a copy of anything. Refuses to replace anything else in shared/.
+stage_shared_links() {
+  local path dst
   for path in "${SHARED_PATHS[@]}"; do
-    rm -rf -- "${SHARED_DIR:?}/$path" &&
-      mkdir -p "$(dirname "$SHARED_DIR/$path")" &&
-      cp -a -- "$REMOTE_PATH/$path" "$SHARED_DIR/$path" || { log "could not copy $path into $SHARED_DIR"; return 1; }
+    dst="$SHARED_DIR/$path"
+    if [ -L "$dst" ] && [ "$(readlink -- "$dst")" = "$REMOTE_PATH/$path" ]; then continue; fi # an earlier run's, ended before its switch
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+      log "PREFLIGHT: $dst exists. The setup moves $REMOTE_PATH/$path there and replaces nothing. Look at it and move it away."
+      return 1
+    fi
+    mkdir -p -- "$(dirname -- "$dst")" && ln -s -- "$REMOTE_PATH/$path" "$dst" || { log "could not create the link $dst"; return 1; }
   done
 }
 
-# Copies the shared paths from $SHARED_DIR back into the plain checkout at <app>: after the switch,
-# shared/ holds everything the app wrote, and an undo must not go back to the older copies.
-copy_shared_to_checkout() {
-  local path
+# Removes the build links, and only them: shared/ then holds none of the shared paths.
+unstage_shared_links() {
+  local path dst
   for path in "${SHARED_PATHS[@]}"; do
-    rm -rf -- "${REMOTE_PATH:?}/$path" &&
-      mkdir -p "$(dirname "$REMOTE_PATH/$path")" &&
-      cp -a -- "$SHARED_DIR/$path" "$REMOTE_PATH/$path" || { log "could not copy $path back into $REMOTE_PATH"; return 1; }
+    dst="$SHARED_DIR/$path"
+    [ -L "$dst" ] && [ "$(readlink -- "$dst")" = "$REMOTE_PATH/$path" ] || { log "$dst is not the build's link to $REMOTE_PATH/$path"; return 1; }
+    rm -f -- "$dst" || { log "could not remove the link $dst"; return 1; }
   done
-  [ "${#SHARED_PATHS[@]}" -eq 0 ] || log "copied ${SHARED_PATHS[*]} from $SHARED_DIR back into $REMOTE_PATH"
 }
 
-# A shared path is copied from the checkout to shared/. A symbolic link whose meaning depends on where
-# it sits would point elsewhere there: the shared path itself being a link, or a link inside it that
-# leads out of it relatively or into the checkout absolutely. Refused, with the link named.
+# Every move of the setup and its undo is a rename, so a path is whole in one place at every moment.
+# That needs the checkout, its shared paths and <app>-deploy on one file system.
+check_same_filesystem() {
+  local dev path d
+  dev=$(stat -c %d -- "$APP_HOME") || { log "PREFLIGHT: could not stat $APP_HOME"; return 1; }
+  for path in . "${SHARED_PATHS[@]}"; do
+    d=$(stat -c %d -- "$REMOTE_PATH/$path") || { log "PREFLIGHT: could not stat $REMOTE_PATH/$path"; return 1; }
+    if [ "$d" != "$dev" ]; then
+      log "PREFLIGHT: $REMOTE_PATH/$path is not on the file system of $APP_HOME; the setup moves it with a rename, which needs one file system"
+      return 1
+    fi
+  done
+}
+
+# A shared path moves from the checkout to shared/, so a symbolic link that depends on where it sits
+# would lead elsewhere there. Refused, naming the link: the shared path itself being a link or under
+# a linked directory; a link inside it that resolves into the checkout (or <app>-deploy) outside the
+# shared path; a relative link whose text leaves the shared path, even if it comes back through
+# another link. (After the move, verify_shared_links checks every link again in its new place.)
 check_shared_sources() {
-  local checkout=$1 path src base link text target
+  local checkout=$1 path src real checkout_real home_real tmp link text physical lexical bad=0
+  checkout_real=$(realpath -e -- "$checkout") && home_real=$(realpath -m -- "$APP_HOME") ||
+    { log "PREFLIGHT: could not resolve $checkout"; return 1; }
   for path in "${SHARED_PATHS[@]}"; do
     src="$checkout/$path"
     if [ -L "$src" ]; then
-      log "PREFLIGHT: $src is a symbolic link (to $(readlink "$src")); copied to $SHARED_DIR it could point elsewhere."
+      log "PREFLIGHT: $src is a symbolic link (to $(readlink -- "$src")); moved to $SHARED_DIR it could lead elsewhere."
       log "    Replace it with what it points to, then run the setup again."
       return 1
     fi
-    [ -d "$src" ] || continue
-    base=$(realpath -m -- "$src")
-    while IFS= read -r -d '' link; do
-      text=$(readlink "$link")
-      if [[ $text == /* ]]; then
-        target=$(realpath -m -- "$text")
-        [[ $target != "$REMOTE_PATH" && $target != "$REMOTE_PATH"/* ]] || [[ $target == "$base" || $target == "$base"/* ]] && continue
-      else
-        target=$(realpath -m -- "$(dirname "$link")/$text")
-        [[ $target == "$base" || $target == "$base"/* ]] && continue
-      fi
-      log "PREFLIGHT: $link -> $text leads out of the shared path $path; copied to $SHARED_DIR it would point elsewhere."
-      log "    Replace it with what it points to (or make it point inside $path), then run the setup again."
+    real=$(realpath -e -- "$src") || { log "PREFLIGHT: could not resolve $src"; return 1; }
+    if [ "$real" != "$checkout_real/$path" ]; then
+      log "PREFLIGHT: $src is reached through a symbolic link (it is $real); the setup can only move it where it is."
       return 1
-    done < <(find "$src" -type l -print0)
+    fi
+    [ -d "$src" ] || continue
+    tmp=$(mktemp) || return 1
+    find "$src" -type l -print0 >"$tmp" || { rm -f "$tmp"; log "PREFLIGHT: could not list the symbolic links in $src"; return 1; }
+    while IFS= read -r -d '' link; do
+      text=$(readlink -- "$link") && physical=$(realpath -m -- "$link") || { bad=1; log "PREFLIGHT: could not resolve $link"; break; }
+      if [[ $text != /* ]]; then
+        lexical=$(realpath -m -s -- "$(dirname -- "$link")/$text") || { bad=1; log "PREFLIGHT: could not resolve $link"; break; }
+        if ! inside "$lexical" "$src"; then
+          bad=1
+          log "PREFLIGHT: $link -> $text leaves the shared path $path; moved to $SHARED_DIR it would lead elsewhere."
+          continue
+        fi
+      fi
+      inside "$physical" "$real" && continue
+      if inside "$physical" "$checkout_real" || inside "$physical" "$home_real"; then
+        bad=1
+        log "PREFLIGHT: $link -> $text leads to $physical, outside the shared path $path but inside $checkout or $APP_HOME, which the setup moves."
+      fi
+    done <"$tmp"
+    rm -f "$tmp"
+    if [ "$bad" -ne 0 ]; then
+      log "    Replace each with what it points to (or make it point inside $path), then run the setup again."
+      return 1
+    fi
   done
 }
 
-# The paths `git status` shows in a checkout or release, one per line: untracked, ignored and changed
-# tracked files (whole directories collapsed, the way git shows them).
-status_paths() {
-  local entry
+# Prints, sorted, "<link>\t<target>\0" for every symbolic link inside the shared paths under $1 (the
+# checkout before the move, shared/ after it): a target inside the shared path as "=<path>/<rest>",
+# any other as its absolute path. The same lines before and after mean every link still leads where it did.
+shared_link_map() {
+  local root=$1 root_real path base link target links lines rc=0
+  root_real=$(realpath -e -- "$root") || return 1
+  links=$(mktemp) && lines=$(mktemp) || return 1
+  for path in "${SHARED_PATHS[@]}"; do
+    [ -d "$root/$path" ] || continue
+    base="$root_real/$path"
+    find "$root/$path" -type l -print0 >"$links" || { rc=1; break; }
+    while IFS= read -r -d '' link; do
+      target=$(realpath -m -- "$link") || { rc=1; break 2; }
+      inside "$target" "$base" && target="=$path${target#"$base"}"
+      printf '%s\t%s\0' "${link#"$root/"}" "$target" >>"$lines"
+    done <"$links"
+  done
+  [ "$rc" -ne 0 ] || sort -z "$lines" || rc=1
+  rm -f "$links" "$lines"
+  return "$rc"
+}
+
+# After the move and the switch: every link inside the shared paths leads where it led in the checkout.
+verify_shared_links() {
+  local before=$1 after
+  after=$(mktemp) || return 1
+  if ! shared_link_map "$SHARED_DIR" >"$after"; then
+    rm -f "$after"
+    log "could not list the symbolic links in $SHARED_DIR"
+    return 1
+  fi
+  if ! cmp -s "$before" "$after"; then
+    log "a symbolic link inside the shared paths leads elsewhere since the move (<link> <target>, before then after):"
+    diff <(tr '\0' '\n' <"$before") <(tr '\0' '\n' <"$after") | sed -n 's/^[<>] /    /p' | head -n 20 | while IFS= read -r line; do log "$line"; done
+    rm -f "$after"
+    return 1
+  fi
+  rm -f "$after"
+}
+
+# Prints, NUL-terminated, every path `git status` shows in the checkout (untracked, ignored, or a
+# changed tracked file) that is not a shared path or inside one. A directory git shows whole that
+# holds a shared path is listed by its other entries instead. Fails when git or find fails (and
+# says so on stderr: stdout is the list).
+unshared_paths() {
+  local checkout=$1 tmp entry rc=0
+  tmp=$(mktemp) || return 1
+  if ! git -C "$checkout" status --porcelain=v1 -z --ignored=traditional --untracked-files=normal >"$tmp"; then
+    rm -f "$tmp"
+    log "PREFLIGHT: git status failed in $checkout" >&2
+    return 1
+  fi
   while IFS= read -r -d '' entry; do
     case ${entry:0:1} in R | C) IFS= read -r -d '' _ ;; esac # a rename's or copy's source path follows
     entry=${entry:3}
-    printf '%s\n' "${entry%/}"
-  done < <(git -C "$1" status --porcelain=v1 -z --ignored=traditional --untracked-files=normal)
+    unshared_entry "$checkout" "${entry%/}" || { rc=1; break; }
+  done <"$tmp"
+  rm -f "$tmp"
+  return "$rc"
 }
 
-# What the plain checkout holds that the release will not: paths git shows in the checkout that are
-# neither shared (nor inside a shared path) nor shown in the freshly built release (dependencies,
-# build output). Local edits of tracked files are among them.
-unclaimed_paths() {
-  local checkout=$1 release=$2 path shared
-  local -A in_release=()
-  while IFS= read -r path; do in_release[$path]=1; done < <(status_paths "$release")
-  while IFS= read -r path; do
-    [ -z "${in_release[$path]:-}" ] || continue
-    for shared in "${SHARED_PATHS[@]}"; do
-      [ "$path" != "$shared" ] && [[ $path != "$shared"/* ]] || continue 2
-    done
-    printf '%s\n' "$path"
-  done < <(status_paths "$checkout")
+unshared_entry() {
+  local checkout=$1 path=$2 shared tmp child rc=0
+  for shared in "${SHARED_PATHS[@]}"; do
+    inside "$path" "$shared" && return 0
+  done
+  for shared in "${SHARED_PATHS[@]}"; do
+    [[ $shared == "$path"/* ]] || continue
+    # path holds a shared path: its other entries, one level down at a time
+    tmp=$(mktemp) || return 1
+    find "$checkout/$path" -mindepth 1 -maxdepth 1 -print0 >"$tmp" || { rm -f "$tmp"; log "PREFLIGHT: could not list $checkout/$path" >&2; return 1; }
+    while IFS= read -r -d '' child; do
+      unshared_entry "$checkout" "$path/${child##*/}" || { rc=1; break; }
+    done <"$tmp"
+    rm -f "$tmp"
+    return "$rc"
+  done
+  printf '%s\0' "$path"
 }
 
-# Every unclaimed path must be confirmed with --leave-behind: it stays in $LEGACY_CHECKOUT and the
-# release runs without it. Persistent data the app needs belongs in "shared" instead.
+# Everything the checkout holds outside git that is not shared stays in $LEGACY_CHECKOUT, and the
+# release runs without it. Nothing is assumed to be rebuilt or disposable, whatever its name: each
+# such path must be confirmed with --leave-behind, or the setup refuses and lists it with its size.
 check_disposition() {
-  local path kept missing=()
-  local -a unclaimed
-  mapfile -t unclaimed < <(unclaimed_paths "$REMOTE_PATH" "$NEW_RELEASE")
-  for path in "${unclaimed[@]}"; do
+  local path kept tmp size
+  local -a unshared missing=()
+  tmp=$(mktemp) || return 1
+  if ! unshared_paths "$REMOTE_PATH" >"$tmp"; then
+    rm -f "$tmp"
+    log "PREFLIGHT: could not list what $REMOTE_PATH holds outside git"
+    return 1
+  fi
+  mapfile -d '' -t unshared <"$tmp"
+  rm -f "$tmp"
+  for path in "${unshared[@]}"; do
     for kept in "${LEAVE_BEHIND[@]}"; do [ "$path" != "$kept" ] || continue 2; done
     missing+=("$path")
   done
   if [ "${#missing[@]}" -gt 0 ]; then
-    log "PREFLIGHT: $REMOTE_PATH holds what the release would not have (outside git or changed, not shared, not made by the build):"
-    for path in "${missing[@]}"; do log "    $path"; done
-    log "    Add what the app needs or writes (settings, databases, uploads) to \"shared\" in deploy.json. Confirm the rest stays"
-    log "    behind in $LEGACY_CHECKOUT by naming each: deploy --setup-releases$(printf ' --leave-behind %q' "${missing[@]}")"
+    log "PREFLIGHT: $REMOTE_PATH holds paths outside git (untracked, ignored or changed) that are not shared:"
+    for path in "${missing[@]}"; do
+      size=$(du -sk -- "$REMOTE_PATH/$path" 2>/dev/null | cut -f1)
+      log "    $path    (${size:-?} KiB)"
+    done
+    log "    The release is built from git and links only the shared paths; each of these stays behind in $LEGACY_CHECKOUT"
+    log "    and the release runs WITHOUT it. Data the app writes (a database, uploads) belongs in \"shared\" in deploy.json."
+    log "    What the build makes again (node_modules, .next) or what is not needed, confirm by naming each:"
+    log "    deploy --setup-releases$(printf ' --leave-behind %q' "${LEAVE_BEHIND[@]}" "${missing[@]}")"
     return 1
   fi
-  [ "${#unclaimed[@]}" -eq 0 ] || log "ok: confirmed to stay behind in the old checkout: ${unclaimed[*]}"
-  [ "${#unclaimed[@]}" -gt 0 ] || log "ok: the checkout holds nothing outside git besides the shared paths and what the build makes"
+  if [ "${#unshared[@]}" -gt 0 ]; then log "ok: confirmed to stay behind in the old checkout: ${unshared[*]}"; else
+    log "ok: the checkout holds nothing outside git besides the shared paths"
+  fi
 }
 
-# Puts the plain checkout back at <app> and starts it: after a failed setup, or to finish one that
-# was interrupted during its switch. When the marker exists, shared/ holds the current copy of the
-# shared paths (the app may have written to it since the switch), so it is copied back first.
+# Puts the plain checkout back at <app> and starts it, from whatever state a setup with a marker
+# reached. Nothing changes unless every process that runs from the app's directories is stopped
+# first. Each step checks where things are, so an undo that is interrupted can simply run again.
 undo_setup() {
-  local ok=1
   section "UNDO: put the plain checkout back at $REMOTE_PATH"
-  stop_processes || log "WARNING: not every process stopped (see above)"
-  if [ -L "$REMOTE_PATH" ]; then rm -f "$REMOTE_PATH" || log "could not remove the link $REMOTE_PATH"; fi
-  if [ ! -e "$REMOTE_PATH" ] && [ -d "$LEGACY_CHECKOUT" ]; then
-    mv -T "$LEGACY_CHECKOUT" "$REMOTE_PATH" || log "could not move $LEGACY_CHECKOUT back"
+  if ! { stop_processes && check_app_processes stopped; }; then
+    log "UNDO STOPPED before changing anything: not every process that could write is stopped (see above)."
+    undo_failed
+    return
   fi
-  [ -d "$REMOTE_PATH" ] && [ ! -L "$REMOTE_PATH" ] || { log "$REMOTE_PATH is not the plain checkout"; ok=0; }
-  if [ "$ok" -eq 1 ] && [ -e "$SETUP_MARKER" ]; then copy_shared_to_checkout || ok=0; fi
-  if [ "$ok" -eq 1 ] && restart_processes && { section "health check after undo"; check_health; }; then
-    rm -f "$SETUP_MARKER" || log "WARNING: could not delete $SETUP_MARKER; delete it by hand (the checkout is current)"
+  restore_checkout || { undo_failed; return; }
+  if restart_processes && { section "health check after undo"; check_health; }; then
+    remove_setup_marker || log "WARNING: could not delete $SETUP_MARKER; delete it by hand (the checkout is current)"
     log "UNDONE: $NAME runs from the plain checkout at $REMOTE_PATH again and is healthy."
     prune_releases # nothing is live in the release layout
     record_history setup-undone
     return "$EXIT_ROLLED_BACK"
   fi
-  log "UNDO FAILED: $NAME may be down. Look now: pm2 status; ls -l $REMOTE_PATH $APP_HOME"
-  log "    The plain checkout should be at $REMOTE_PATH (or still at $LEGACY_CHECKOUT)."
-  [ ! -e "$SETUP_MARKER" ] || log "    $SHARED_DIR holds the current copy of: ${SHARED_PATHS[*]}. Running deploy --setup-releases again finishes the undo."
+  log "the checkout is back in place, but it did not start healthy."
+  undo_failed
+}
+
+undo_failed() {
+  log "UNDO FAILED: $NAME may be down. Look now: pm2 status; ls -l $REMOTE_PATH $APP_HOME $SHARED_DIR"
+  log "    $SETUP_MARKER stays: running deploy --setup-releases again continues the undo from where it is."
   record_history setup-undo-failed
   return "$EXIT_ROLLBACK_FAILED"
 }
 
-# deploy --setup-releases: moves a plain checkout to the release layout, keeping the live commit.
-# Idempotent: an app already set up is left alone. Until its switch, a setup never modifies the
-# checkout, so a run that stopped before it is simply started over. A run interrupted during its
-# switch leaves $SETUP_MARKER; the next run undoes it (from whatever state the switch reached) and
-# then sets up again.
+# The filesystem part of the undo: the link removed, the checkout back at <app>, every shared path
+# moved back into it. Refuses, changing nothing more, on any state it cannot explain.
+restore_checkout() {
+  local path in_checkout in_shared
+  # A release that replaced the link of a shared path with a file of its own holds newer data than shared/.
+  if [ -d "$MARKER_RELEASE" ]; then
+    for path in "${SHARED_PATHS[@]}"; do
+      if { [ -e "$MARKER_RELEASE/$path" ] || [ -L "$MARKER_RELEASE/$path" ]; } &&
+        { [ ! -L "$MARKER_RELEASE/$path" ] || [ "$(readlink -- "$MARKER_RELEASE/$path")" != "$SHARED_DIR/$path" ]; }; then
+        log "$MARKER_RELEASE/$path is no longer the link to $SHARED_DIR/$path; which copy is current must be decided by hand."
+        return 1
+      fi
+    done
+  fi
+  if [ -L "$REMOTE_PATH" ]; then
+    if [ "$(readlink -- "$REMOTE_PATH")" != "$MARKER_RELEASE" ]; then
+      log "$REMOTE_PATH links to $(readlink -- "$REMOTE_PATH"), not to $MARKER_RELEASE, the release of run $MARKER_RUN"
+      return 1
+    fi
+    rm -f -- "$REMOTE_PATH" || { log "could not remove the link $REMOTE_PATH"; return 1; }
+  fi
+  if [ -e "$REMOTE_PATH" ] && [ -e "$LEGACY_CHECKOUT" ]; then
+    log "both $REMOTE_PATH and $LEGACY_CHECKOUT exist; which is the checkout must be decided by hand"
+    return 1
+  fi
+  if [ ! -e "$REMOTE_PATH" ]; then
+    [ -d "$LEGACY_CHECKOUT" ] || { log "neither $REMOTE_PATH nor $LEGACY_CHECKOUT exists"; return 1; }
+    mv -T -- "$LEGACY_CHECKOUT" "$REMOTE_PATH" || { log "could not move $LEGACY_CHECKOUT back to $REMOTE_PATH"; return 1; }
+    log "moved the checkout back to $REMOTE_PATH"
+  fi
+  [ -d "$REMOTE_PATH" ] && [ ! -L "$REMOTE_PATH" ] || { log "$REMOTE_PATH is not the plain checkout"; return 1; }
+  for path in "${SHARED_PATHS[@]}"; do
+    in_checkout=0 in_shared=0
+    [ ! -e "$REMOTE_PATH/$path" ] && [ ! -L "$REMOTE_PATH/$path" ] || in_checkout=1
+    [ ! -e "$SHARED_DIR/$path" ] && [ ! -L "$SHARED_DIR/$path" ] || in_shared=1
+    case $in_checkout$in_shared in
+      10) ;;
+      01)
+        mkdir -p -- "$(dirname -- "$REMOTE_PATH/$path")" && mv -T -- "$SHARED_DIR/$path" "$REMOTE_PATH/$path" ||
+          { log "could not move $SHARED_DIR/$path back to $REMOTE_PATH/$path"; return 1; }
+        log "moved $path back into $REMOTE_PATH" ;;
+      11) log "$path is both in $REMOTE_PATH and in $SHARED_DIR; which copy is current must be decided by hand"; return 1 ;;
+      00) log "$path is neither in $REMOTE_PATH nor in $SHARED_DIR"; return 1 ;;
+    esac
+  done
+}
+
+# deploy --setup-releases. Does nothing on an app that is set up; after an interrupted setup, only undoes it.
 setup_main() {
-  local head origin path rc
+  local head origin path links rc
   section "set up releases for $NAME at $REMOTE_PATH, keeping the live commit ${SHA:0:12} (run $RUN_ID, by $DEPLOYED_BY)"
   check_open_recovery || { refuse "an offline release must be recovered first (see above)"; return; }
-  if [ -e "$SETUP_MARKER" ]; then
-    section "the setup of run $(cat "$SETUP_MARKER" 2>/dev/null) was interrupted during its switch: undoing it first"
+  if [ -e "$SETUP_MARKER" ] || [ -L "$SETUP_MARKER" ]; then
+    section "a setup was interrupted after it wrote $SETUP_MARKER: undoing it"
+    if ! load_setup_marker; then
+      log "UNDO NOT STARTED: the marker cannot be read, so what that setup moved and stopped is unknown. Nothing was changed by this run."
+      log "    $NAME may be down. Look: pm2 status; ls -l $REMOTE_PATH $APP_HOME $SHARED_DIR"
+      record_history setup-undo-failed
+      return "$EXIT_ROLLBACK_FAILED"
+    fi
     undo_setup
     rc=$?
-    [ "$rc" -eq "$EXIT_ROLLED_BACK" ] || return "$rc"
-    log "the interrupted setup is undone; setting up again"
-  elif LIVE_RELEASE=$(current_release); then
+    [ "$rc" -ne "$EXIT_ROLLED_BACK" ] || log "The interrupted setup of run $MARKER_RUN is undone. Run deploy --setup-releases again to set up."
+    return "$rc"
+  fi
+  if LIVE_RELEASE=$(current_release); then
     log "ALREADY SET UP: $REMOTE_PATH -> $LIVE_RELEASE. Nothing to do."
     return "$EXIT_OK"
   fi
-  [ -d "$REMOTE_PATH" ] && [ ! -L "$REMOTE_PATH" ] || { refuse "$REMOTE_PATH is neither a plain checkout nor a link to a release"; return; }
+  [ -d "$REMOTE_PATH" ] && [ ! -L "$REMOTE_PATH" ] || { refuse "$REMOTE_PATH is neither a plain checkout nor a link to a release in $RELEASES_DIR"; return; }
   head=$(git -C "$REMOTE_PATH" rev-parse HEAD) || { refuse "$REMOTE_PATH is not a git checkout"; return; }
   [ "$head" = "$EXPECTED_PREV" ] || { refuse "production is at ${head:0:12}, but the setup was planned against ${EXPECTED_PREV:0:12}; run it again to see the new plan"; return; }
   [ ! -e "$LEGACY_CHECKOUT" ] || { refuse "$LEGACY_CHECKOUT exists; move it away first (an earlier setup that was undone by hand?)"; return; }
@@ -540,38 +829,47 @@ setup_main() {
   for path in "${SHARED_PATHS[@]}"; do
     [ -e "$REMOTE_PATH/$path" ] || { refuse "$REMOTE_PATH/$path does not exist, but deploy.json lists it as shared"; return; }
   done
-  check_shared_sources "$REMOTE_PATH" || { refuse "a shared path cannot be copied as it is (see above)"; return; }
+  check_shared_sources "$REMOTE_PATH" || { refuse "a shared path cannot be moved as it is (see above)"; return; }
   check_pm2_processes || { refuse "pm2 does not run the processes from $REMOTE_PATH (see above)"; return; }
+  check_app_processes || { refuse "pm2 runs a process from the app that the setup would not stop (see above)"; return; }
+  section "what the checkout holds outside git"
+  check_disposition || { refuse "the checkout holds paths whose fate is not settled (see above)"; return; }
 
   section "prepare $APP_HOME"
   mkdir -p "$RELEASES_DIR" "$SHARED_DIR" || { refuse "cannot create $APP_HOME"; return; }
-  check_space "$REMOTE_PATH" || { refuse "not enough free space (see above)"; return; }
+  check_same_filesystem || { refuse "the setup cannot move the shared paths with a rename (see above)"; return; }
+  rm -rf -- "$APP_HOME"/.setup-switching-* # a marker that was never complete (nothing was stopped) or already retired
   if [ ! -d "$REPO_DIR" ]; then git init --quiet --bare "$REPO_DIR" || { refuse "cannot create $REPO_DIR"; return; }; fi
   { git -C "$REPO_DIR" remote get-url origin >/dev/null 2>&1 && git -C "$REPO_DIR" remote set-url origin "$origin"; } ||
     git -C "$REPO_DIR" remote add origin "$origin" || { refuse "cannot set the origin of $REPO_DIR"; return; }
+  # What an earlier setup left (a release whose build was killed): nothing is live in this layout yet,
+  # and its space counts for this one.
+  prune_releases
+  check_space "$REMOTE_PATH" || { refuse "not enough free space (see above)"; return; }
   fetch_commit || { refuse "could not fetch ${SHA:0:12} from origin"; return; }
-  prune_releases # what an earlier, unfinished setup left; nothing is live in this layout yet
-  # A first copy for the build (Next.js reads .env while building); the final one is taken while the app is stopped.
-  copy_shared_from_checkout || { refuse "could not copy the shared paths (see above)"; return; }
+  links=$(mktemp) || { refuse "cannot create a temporary file"; return; }
+  stage_shared_links || { rm -f "$links"; refuse "shared/ holds something the setup would replace (see above)"; return; }
 
-  create_release || { abandon_release "$head" "building the release failed" build-failed; return; }
-  section "what the checkout holds that the release will not"
-  if ! check_disposition; then
+  create_release || { rm -f "$links"; unstage_shared_links; abandon_release "$head" "building the release failed" build-failed; return; }
+  if ! unstage_shared_links || ! write_setup_marker; then
+    rm -f "$links"
     remove_release "$NEW_RELEASE"
-    refuse "the checkout holds paths whose fate is not settled (see above)"
+    refuse "could not prepare the switch (see above)"
     return
   fi
 
-  # Checked again once stopped, since the app may have written new paths since. From the marker on,
-  # shared/ holds the only current copy of the shared paths, and an undo copies it back.
-  section "switch: stop, final copy of the shared paths, move the checkout aside, link the release, start"
-  if stop_processes && check_disposition && check_shared_sources "$REMOTE_PATH" && copy_shared_from_checkout &&
-    printf '%s\n' "$RUN_ID" >"$SETUP_MARKER" &&
-    mv -T "$REMOTE_PATH" "$LEGACY_CHECKOUT" && log "moved the plain checkout to $LEGACY_CHECKOUT" &&
-    switch_to "$NEW_RELEASE" && restart_processes; then
+  # From here on the marker exists: any failure, or the next --setup-releases after an interruption, undoes.
+  section "switch: stop, check again, move the shared paths to $SHARED_DIR and the checkout aside, link the release, start"
+  if stop_processes && check_app_processes stopped && check_disposition &&
+    check_shared_sources "$REMOTE_PATH" && check_same_filesystem &&
+    { shared_link_map "$REMOTE_PATH" >"$links" || { log "could not list the symbolic links in the shared paths"; false; }; } &&
+    move_shared_out &&
+    mv -T -- "$REMOTE_PATH" "$LEGACY_CHECKOUT" && log "moved the plain checkout to $LEGACY_CHECKOUT" &&
+    switch_to "$NEW_RELEASE" && verify_shared_links "$links" && restart_processes; then
+    rm -f "$links"
     section "health check"
     if check_health; then
-      rm -f "$SETUP_MARKER" ||
+      remove_setup_marker ||
         log "WARNING: could not delete $SETUP_MARKER. Delete it by hand: deploys refuse while it exists, and a setup would undo this one."
       log "SET UP: $NAME runs from $REMOTE_PATH -> $NEW_RELEASE, on the same commit ${SHA:0:12}."
       [ "${#LEAVE_BEHIND[@]}" -eq 0 ] || log "Left behind in $LEGACY_CHECKOUT, as confirmed: ${LEAVE_BEHIND[*]}"
@@ -581,7 +879,20 @@ setup_main() {
     fi
     log "FAILED: the health check did not pass."
   else
+    rm -f "$links"
     log "FAILED: a step of the switch failed (see above)."
   fi
+  MARKER_RUN=$RUN_ID MARKER_RELEASE=$NEW_RELEASE
   undo_setup
+}
+
+# Moves each shared path from the checkout into shared/: one rename each, while every process is stopped.
+move_shared_out() {
+  local path
+  for path in "${SHARED_PATHS[@]}"; do
+    if [ -e "$SHARED_DIR/$path" ] || [ -L "$SHARED_DIR/$path" ]; then log "$SHARED_DIR/$path exists"; return 1; fi
+    mkdir -p -- "$(dirname -- "$SHARED_DIR/$path")" && mv -T -- "$REMOTE_PATH/$path" "$SHARED_DIR/$path" ||
+      { log "could not move $REMOTE_PATH/$path to $SHARED_DIR/$path"; return 1; }
+  done
+  [ "${#SHARED_PATHS[@]}" -eq 0 ] || log "moved into $SHARED_DIR: ${SHARED_PATHS[*]}"
 }
