@@ -24,6 +24,9 @@ deploy --dry-run   # the plan: what ships, what is live now, every step. Changes
 deploy             # do it
 ```
 
+A node-app needs the [release layout](#releases) on the host; set it up once
+per app with `deploy --setup-releases`.
+
 `deploy` always ships the current `origin/main`, never your working tree or
 branch. It refuses when local `main` has commits that are not pushed.
 
@@ -35,20 +38,24 @@ What happens:
 2. **On the VPS**, as a job detached from your terminal, holding the lock
    `~/.deploy/locks/<name>.lock` so two deploys of one app can never overlap:
    - **node-app:** check production is still on the commit the plan saw,
-     `git fetch` + `reset --hard` to the commit, then per process `npm ci`,
-     `prisma migrate deploy` (if configured) and the build; `pm2 restart
-     --update-env` every process, `pm2 save`. With `"migrations": "offline"`
-     the order is different, see [Offline migrations](#offline-migrations).
+     then build the commit as a new [release](#releases) in its own
+     directory (`npm ci`, `prisma migrate deploy` if configured, the build,
+     per process) while the live version keeps serving, untouched. Then the
+     switch: point `remote_path` at the new release (one rename), `pm2
+     restart --update-env` every process, `pm2 save`. With `"migrations":
+     "offline"` the order is different, see [Offline migrations](#offline-migrations).
    - **static-site:** the site is built on the Mac from the clean export and
      uploaded first; the job keeps a copy of the live files and publishes the
      new ones with `rsync --delete`.
 3. **Health check:** `health_url` must answer 2xx/3xx (node-app: and every
    process must be `online` in pm2 and accepting connections on its port).
    6 tries, 5 seconds apart.
-4. **Rollback** on any failure after production was touched: node-app resets
-   to the previous commit, reinstalls, rebuilds and restarts (migrations are
-   not reverted, unless the app uses offline migrations, which restore a
-   database backup first); static-site restores the previous files.
+4. **Rollback** on any failure after production was touched: node-app points
+   `remote_path` back at the previous release, which is still built, and
+   restarts it; nothing is rebuilt (migrations are not reverted, unless the
+   app uses offline migrations, which restore a database backup first). A
+   failed build touches nothing: the new release is removed. static-site
+   restores the previous files.
 
 Ctrl-C, a sleeping laptop or a dropped connection only detaches your
 terminal; the job finishes on the VPS. Each run keeps its job script, log and
@@ -63,7 +70,7 @@ exit code in `~/.deploy/runs/<run-id>/` on the VPS (kept 30 days), and
 | 1 | refused on the Mac (unpushed commits, bad config, failed security check, failed static build); nothing changed |
 | 10 | refused on the VPS (production moved since the plan, fetch failed, ...); nothing changed |
 | 11 | another deploy of this app is running; nothing changed |
-| 20 | the deploy failed and was rolled back; production is healthy on the previous version (offline migrations: the database was restored too) |
+| 20 | the deploy failed and production is on the previous version: a failed build changed nothing, a failure after the switch was rolled back and the previous version is healthy (offline migrations: the database was restored too). `--setup-releases`: the setup failed and the plain checkout serves as before |
 | 30 | the deploy failed **and** the rollback failed; production may be down. With offline migrations also: the database restore failed and nothing was started on purpose (see "When the restore fails") |
 | 40 | lost the connection (or Ctrl-C); the deploy keeps running on the VPS |
 | 99 | the remote job ended unexpectedly; read its log |
@@ -74,7 +81,7 @@ One file at the repository root, committed like code. `deploy` reads it from
 the commit it deploys. Every key shown is required unless marked optional;
 unknown keys are rejected.
 
-### node-app (Next.js, NestJS, any process pm2 runs from a git checkout)
+### node-app (Next.js, NestJS, any process pm2 runs from a release of a git repository)
 
 ```json
 {
@@ -84,6 +91,7 @@ unknown keys are rejected.
   "remote_path": "/home/kenneth/apps/mythology",
   "health_url": "https://mythology.sontiac.com/",
   "audit_fail_on": "critical",
+  "shared": [".env"],
   "processes": [
     {
       "pm2_name": "mythology-frontend",
@@ -106,7 +114,8 @@ unknown keys are rejected.
 |---|---|
 | `name` | Identifies the app for the lock, run ids and history. Lowercase, digits, dashes. |
 | `host` | The ssh host (an alias from `~/.ssh/config`). |
-| `remote_path` | The app's git checkout on the host. |
+| `remote_path` | The path pm2 runs the app from: a link to the live release (see [Releases](#releases)). No trailing slash. |
+| `shared` | The paths, relative to the repo root, that live outside the releases and are linked into each one: the server's `.env` files and any directory the app writes data to. `[]` for none. The commit must not track them. |
 | `health_url` | Public URL that must answer 2xx/3xx after the restart. |
 | `audit_fail_on` | `never`, `low`, `moderate`, `high` or `critical`: the `npm audit` level that blocks a deploy. |
 | `processes[].pm2_name` | The pm2 process to restart. |
@@ -114,7 +123,7 @@ unknown keys are rejected.
 | `processes[].working_dir` | Where its `package.json` is, relative to the repo root. |
 | `processes[].build_cmd` | Shell command run there after `npm ci`. |
 | `processes[].prisma_schema_dir` | Optional. Where to run `npx prisma migrate deploy`; leave it out when there is no prisma. |
-| `processes[].migrations` | Optional, `"online"` (default) or `"offline"`. `"offline"` needs `prisma_schema_dir` and releases with a short pause and a database backup; see [Offline migrations](#offline-migrations). Without the key an app deploys exactly as before. |
+| `processes[].migrations` | Optional, `"online"` (default) or `"offline"`. `"offline"` needs `prisma_schema_dir`, with `<prisma_schema_dir>/.env` in `shared`, and releases with a short pause and a database backup; see [Offline migrations](#offline-migrations). |
 
 ### static-site (Vite or other pre-built files served by Caddy `file_server`)
 
@@ -135,6 +144,123 @@ unknown keys are rejected.
 `remote_path` is the directory Caddy serves; `dist_dir` is the build output
 relative to `working_dir`. The live commit is recorded on the VPS in
 `~/.deploy/state/<name>.commit`.
+
+## Releases
+
+A node-app is never built where it runs. Each deploy builds the commit in a
+new directory while the live version keeps serving from its own, untouched;
+then one rename switches the app over and pm2 restarts it. Building in place
+(the tool did until Dec 2026) replaced the files and `node_modules` of the
+running server: mindstory.ai answered 500 on every page for minutes during a
+build (`Failed to load static file for page: / ENOENT .../.next/server/pages/index.html`).
+
+### Layout
+
+For `"remote_path": "/home/kenneth/apps/mindstory"`:
+
+```
+apps/mindstory                   -> link to the live release
+apps/mindstory-deploy/repo.git   bare repository; every release is a git worktree of it
+apps/mindstory-deploy/releases/  <run id>/ per release: the live one, the one before it,
+                                 and the one being built while a deploy runs
+apps/mindstory-deploy/shared/    the "shared" paths (.env, data); each release links them
+```
+
+`git -C apps/mindstory rev-parse HEAD` still gives the live commit (a worktree
+is a checkout). A release is built, and runs, at its own real path, so nothing
+in it depends on the link.
+
+### A deploy
+
+1. **Preflight**, changing nothing: `remote_path` is a link to a release;
+   every shared path exists in `shared/` and is still a link in the live
+   release; pm2 restarts every process from `remote_path` (below); free space
+   for one more release the size of the live one, plus 2 GiB.
+2. Remove every release but the live one; `git worktree add` the commit as
+   `releases/<run id>`, link the shared paths into it, then per process `npm
+   ci`, `prisma migrate deploy` (online migrations) and the build. The live
+   version is not touched. A failure here removes the new release and ends
+   with exit 20; nothing else changed and nothing was restarted.
+3. **The switch:** a new link renamed over `remote_path` (atomic), `pm2
+   restart --update-env` every process, `pm2 save`. The only interruption is
+   the restart itself.
+4. **Health check.** Healthy: the new release and the one before it are kept,
+   older ones removed. Not healthy: `remote_path` points back at the previous
+   release, which is still built, and it is restarted (nothing is rebuilt;
+   online migrations are not reverted). Exit 20, or 30 if that is not healthy either.
+
+The previous release stays on disk until the next deploy starts. To go back to
+it by hand: `ln -s <release> <remote_path>.tmp && mv -T <remote_path>.tmp
+<remote_path> && pm2 restart <process>`.
+
+### pm2 must run each process from `remote_path`
+
+pm2 records a process's directory when it is started and keeps it as a plain
+string (pm2 6.0.14 `lib/Common.js`: `path.resolve(app.cwd)`, no symlink
+resolution). With `--cwd /home/kenneth/apps/mindstory` every `pm2 restart`
+enters the link again and so starts the live release, while a running process
+keeps the release it started in (the kernel resolves the link when the process
+enters the directory). Started without `--cwd`, pm2 records the real
+directory, a release, and every later restart would run that release forever.
+The preflight refuses a process whose recorded directory is not `remote_path`
+or inside it, or whose script path is inside `<remote_path>-deploy`. To
+create or re-create a process:
+
+```bash
+pm2 start npm --name mindstory --cwd /home/kenneth/apps/mindstory -- start   # plus the app's own options
+pm2 save
+```
+
+(MindStory's process must also not inherit a sourced `.env`: start it with
+`env -i HOME="$HOME" PATH="$PATH" PORT=3400 pm2 start ...` as its CLAUDE.md
+says, adding `--cwd`.)
+
+### Shared files
+
+The server's settings stay where they were for the app: `apps/mindstory/.env`
+is the link `releases/<live>/.env` -> `shared/.env`. Edit `shared/.env`
+directly. Editing through the link works with editors that keep links, but
+`sed -i`, `cp` over it and some editors replace the link with a plain file,
+which the running app reads until the next deploy and the next release would
+not: the preflight refuses then and prints the two commands that put it right.
+A setting takes effect at the next restart, as before.
+
+### Set up once per app: `deploy --setup-releases`
+
+Moves a plain checkout to this layout, keeping the commit that is live (no new
+code ships, so there are no security checks). Needs `shared` in `deploy.json`
+on `origin/main`. `--dry-run` prints the plan. On the host, under the app's lock:
+
+1. Checks: `remote_path` is a plain checkout on the live commit with an origin,
+   every shared path exists in it, pm2 runs every process from it, free space.
+2. Creates `<remote_path>-deploy/`: `repo.git` (bare, the checkout's origin),
+   fetches the live commit, copies the shared paths to `shared/`.
+3. Builds the release (worktree, shared paths linked, `npm ci`, build, no
+   migrations) while the checkout keeps serving. A failure removes it (exit 20).
+4. The switch: `pm2 stop` every process; copy the shared paths again, so what
+   the app wrote until it stopped is kept; move the checkout to
+   `<remote_path>-deploy/pre-release-checkout`; link `remote_path` to the
+   release; `pm2 restart`; `pm2 save`. The interruption is a stop and a start.
+5. Health check. Not healthy: stop, remove the link, move the checkout back,
+   restart it (exit 20; 30 if that fails too).
+
+It then lists what the old checkout holds outside git and not shared (build
+output, old `.env` backups, notes) and prints the command to delete it; it
+deletes nothing itself. Running it again on an app that is set up does
+nothing; an interrupted run is started over (before the switch, the checkout
+is never modified). pm2 keeps its recorded directory (the same path, now a
+link), so existing processes need no change.
+
+The shared paths of the node apps on `sontiac` (read from the host on Dec 1, 2026):
+
+| App | `shared` |
+|---|---|
+| mindstory | `[".env"]` |
+| mythology | `[".env"]` |
+| sarasota-city-soccer | `[".env"]` |
+| brain-dashboard | `["typescript-version/.env"]` |
+| getsarge | `["server/.env", "data"]` (`data/` holds the SQLite signups database) |
+| sontiac-landing | `[]` |
 
 ## Offline migrations
 
@@ -172,11 +298,11 @@ nothing.
    - the Prisma schema's datasource is `env("DATABASE_URL")` with no `directUrl`;
    - `~/.deploy/backups/<name>/` has at least three times the database size
      free, and a trial dump is written, listed with `pg_restore -l`, and deleted.
-2. Reset to the new commit, `npm ci` and build every process **without
-   migrating**. The old version keeps serving. A failure here rolls the code
-   back as today; the database was never touched and the app was never stopped.
-3. `npx prisma migrate status` in `prisma_schema_dir`. Exit 0 means up to date:
-   `pm2 restart` and the health check as today, no pause, no dump. Any other
+2. Build the new [release](#releases) **without migrating**. The live
+   version keeps serving, untouched. A failure here removes the release; the
+   database was never touched and the app was never stopped (exit 20).
+3. `npx prisma migrate status` in `prisma_schema_dir` of the new release. Exit 0 means up to date:
+   the switch, `pm2 restart` and the health check as for any release, no pause, no dump. Any other
    exit means pending (Prisma exits 1 for pending, for a recorded failed
    migration and for an unreachable database alike; the preflight already
    excluded the last two).
@@ -185,16 +311,16 @@ nothing.
    object's privilege entries is not part of the schema and a restore can change it), the row count of every table and the position of
    every sequence; dump the
    database (`pg_dump -Fc`) to `~/.deploy/backups/<name>/<run id>.dump`; `prisma
-   migrate deploy`; `pm2 restart` every process (which starts a stopped
-   one); health check. The log prints the dump's path and size. The newest five
+   migrate deploy` (the new release's); point `remote_path` at the new
+   release; `pm2 restart` every process (which starts a stopped one); health check. The log prints the dump's path and size. The newest five
    dumps by the host's file modification time are kept, never removing the current one.
 5. **Any failure once the dump exists:** stop the processes, restore the dump
    in **one transaction** (`DROP OWNED BY CURRENT_USER`, which removes
    everything the failed release created, then the dump replayed; `COMMIT` is
    only sent when `pg_restore` read the whole dump, so an unreadable dump
    changes nothing), check that the schema fingerprint, every table's row
-   count and every sequence position equal the recorded ones, then the usual code rollback (reset, `npm
-   ci`, build, restart, health check). Exit 20 when it all works.
+   count and every sequence position equal the recorded ones, then the usual rollback: point
+   `remote_path` back at the previous release (still built) and restart it, health check. Exit 20 when it all works.
 
 ### When the restore fails (exit 30)
 
@@ -208,9 +334,9 @@ ssh <host> 'bash ~/.deploy/runs/<run id>/job.sh --recover'
 
 `--recover` takes the app's lock and runs the same sequence as a failure in the
 pause, from the state saved when the dump was taken (dump path, previous
-commit, schema fingerprint, row counts and sequence positions; no password):
-stop the processes, restore the dump in one transaction, verify it, reset to
-the previous commit, `npm ci`, build, restart, health check. Same exit codes
+commit and release, schema fingerprint, row counts and sequence positions; no password):
+stop the processes, restore the dump in one transaction, verify it, point
+`remote_path` at the previous release, restart, health check. Same exit codes
 (20 when it works, 30 when it does not). A failed restore changes nothing (the
 transaction rolls back), so run it again after fixing what failed. Only an
 unfinished release can be recovered. A recovery opened by an older version of this tool
@@ -226,8 +352,8 @@ and names the run, its recover command and the file to delete. If deleting the
 file fails after a healthy release, the log warns loudly: delete it by hand and
 do not run `--recover`. `--recover` refuses
 (exit 10, nothing changed) unless it names that run, unless the saved state,
-the dump and `pg_restore -l` are fine and `.env` still names the database that
-was backed up, and if production has moved to another commit since the failed run. `history.tsv`
+the dump and `pg_restore -l` are fine, the previous release is still there on its commit, and `.env` still names the database that
+was backed up, and if `remote_path` points at another release than the failed run's or the one before it. `history.tsv`
 records the failed run as `restore-failed`; the recovery's exit code lands in
 `~/.deploy/runs/<run id>/recover-exit-code`.
 
@@ -246,7 +372,7 @@ records the failed run as `restore-failed`; the recovery's exit code lands in
   `DATABASE_URL`, so any other setup could back up one database and migrate
   another. The preflight refuses it.
 - The datasource must use `env("DATABASE_URL")`, with `DATABASE_URL` written
-  out in `.env` in `prisma_schema_dir`: no `$` (variable expansion), no
+  out in `.env` in `prisma_schema_dir` (a shared path, so the live release and the new one read the same file): no `$` (variable expansion), no
   `schema` other than `public`. Besides `schema` and Prisma's own parameters
   (`connection_limit`, `pool_timeout`, `connect_timeout`, `socket_timeout`,
   `pgbouncer`, `statement_cache_size`, `max_connection_lifetime`,
@@ -282,8 +408,8 @@ records the failed run as `restore-failed`; the recovery's exit code lands in
 
 - `bin/deploy`: the command (bash, also runs on macOS's bash 3.2).
 - `lib/validate-config.jq`: the `deploy.json` checks.
-- `lib/remote/`: the job that runs on the VPS; `common.sh` plus one file per type. `node-app-offline.sh` is appended after `node-app.sh` only for apps with an offline process.
-- `test/e2e.sh`: end-to-end test against a Docker container standing in for the VPS (good deploy, failed build, failed health check, lock, refusals, static site, and the offline-migrations scenarios against a real PostgreSQL 16 and Prisma). Run it after changing the tool; it never touches the real VPS. The header of the file says what it does and does not cover.
+- `lib/remote/`: the job that runs on the VPS; `common.sh` plus one file per type. `node-app.sh` holds the release layout and `--setup-releases`; `node-app-offline.sh` is appended after it only for apps with an offline process.
+- `test/e2e.sh`: end-to-end test against a Docker container standing in for the VPS (the setup and its undo, the old version answering during a whole build, the switch, failed build, failed health check and rollback without a rebuild, retention, refusals, lock, static site, and the offline-migrations scenarios against a real PostgreSQL 16 and Prisma). Run it after changing the tool; it never touches the real VPS. `E2E_SCENARIOS=legacy|offline` runs one half. The header of the file says what it does and does not cover.
 
 The reusable GitHub Actions workflows this repository used to hold
 (`node-app.yml`, `static-site.yml`) were removed on Nov 9, 2026; they are in

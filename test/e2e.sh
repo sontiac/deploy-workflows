@@ -7,11 +7,24 @@
 # flock, setsid, GNU tail, rsync, PostgreSQL 16 (pg_dump, pg_restore, psql)
 # and prisma are real.
 #
-# Covers, for every app: a good deploy, a failed build and a failed health
-# check (both rolled back), a held lock, unpushed commits, an invalid
-# deploy.json, a static site's deploy and rollback, and that the job
-# generated for an app without "migrations": "offline" is the job the tool
-# generated before offline migrations existed plus one dead branch.
+# Covers, for a node-app (releases, see README.md "Releases"):
+#   - a plain checkout is refused until `deploy --setup-releases`; its dry run
+#     changes nothing; the setup keeps the live commit, moves .env and a data
+#     directory to shared/ (with what the app wrote up to the stop), leaves the
+#     checkout in pre-release-checkout and lists what it holds outside git; a
+#     second setup does nothing
+#   - a good deploy: the old version answers, unchanged and without an error,
+#     during the whole build (a probe polls it every 0.1 s); then one restart
+#     switches to the new release
+#   - a failed build: never stopped or restarted, the failed release removed
+#   - a failed health check: back on the previous release, nothing rebuilt
+#   - retention: the live release and the one before it
+#   - refusals: a shared link replaced by a plain file, a pm2 process recorded
+#     with a release's own directory, a shared path the commit tracks, a held
+#     lock, unpushed commits, an invalid deploy.json
+#   - an OFFLINE_SCHEMA_DIR in the remote environment does not turn an online
+#     app offline
+#   - a static site's deploy and rollback
 #
 # Covers, for an app with "migrations": "offline" (a tiny real prisma app on a
 # real PostgreSQL 16, the database owned by a role that is not a superuser
@@ -26,6 +39,7 @@
 #   - the migrations succeed (one drops a column that holds data) but the new
 #     version fails its health check: the column and its data come back, exit 20
 #   - the build fails: the app was never stopped, the database is untouched, exit 20
+#   - every failed release goes back to the previous release without rebuilding it
 #   - preflight refusals, each exit 10 with nothing changed: an extra schema,
 #     a missing pg_dump, an object another role owns, a failed migration
 #     already recorded, a DATABASE_URL parameter the tools cannot honour, a
@@ -51,7 +65,8 @@
 #   - deploy.json validation of "migrations"
 #
 # Not covered: a real pm2 (its stop/restart-from-stopped behaviour was checked
-# by hand against pm2 7 and the stub copies it), a non-root deploy user, a
+# by hand against pm2 7, and how it records a process's directory was read in
+# pm2 6.0.14's lib/Common.js; the stub copies both), a non-root deploy user, a
 # database on another host, TLS (sslmode), a database larger than a few
 # kilobytes (free-space and timing limits are read, not exercised), macOS.
 #
@@ -67,8 +82,6 @@ CONTAINER="deploy-e2e-$$"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/deploy-e2e.XXXXXX")
 FAILURES=0
 SCENARIOS=${E2E_SCENARIOS:-all}
-# The last commit before offline migrations existed: its tool is the baseline for the "same job" check.
-BASELINE_COMMIT=fd9b573
 
 cleanup() {
   docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
@@ -135,9 +148,11 @@ docker run -d --init --name "$CONTAINER" node:22-bookworm sleep infinity >/dev/n
 on_box 'apt-get update -qq >/dev/null && apt-get install -y -qq rsync >/dev/null'
 on_box 'cat >/usr/local/bin/pm2 && chmod +x /usr/local/bin/pm2' <<'EOF'
 #!/usr/bin/env bash
-# Test double for pm2: one `node server.js` per name, started from the current directory.
-# Like pm2 7 (checked by hand): restart also starts a stopped process, stop keeps the entry
-# with status "stopped" and fails for an unknown name. Every call is logged to calls.log.
+# Test double for pm2: one `node server.js` per name. Like pm2 (lib/Common.js of 6.0.14; pm2 7
+# checked by hand): `start` records --cwd as given (a path through a symlink stays that path) or
+# else the real directory it is run from, and `restart` starts the process again from the
+# recorded directory; restart also starts a stopped process; stop keeps the entry with status
+# "stopped"; both fail for an unknown name. Every call is logged to calls.log.
 state=/tmp/fake-pm2
 mkdir -p "$state"
 printf '%s %s\n' "$(date +%s.%N)" "$*" >>"$state/calls.log"
@@ -154,27 +169,53 @@ terminate() {
   kill "$(cat "$state/$1.pid")"
   while alive "$1"; do sleep 0.1; done
 }
+launch() {
+  (cd "$(cat "$state/$1.cwd")" && { setsid nohup node server.js >"$state/$1.log" 2>&1 </dev/null & echo $! >"$state/$1.pid"; })
+}
+known() { [ -f "$state/$1.cwd" ] || { echo "[PM2][ERROR] Process or Namespace $1 not found" >&2; exit 1; }; }
 
 case $1 in
+  start) # pm2 start --name <name> [--cwd <dir>]; the script is always server.js
+    shift
+    name="" cwd=""
+    while [ $# -gt 0 ]; do
+      case $1 in --name) name=$2; shift 2 ;; --cwd) cwd=$2; shift 2 ;; *) shift ;; esac
+    done
+    [ -n "$cwd" ] || cwd=$(pwd -P)
+    terminate "$name"
+    printf '%s\n' "$cwd" >"$state/$name.cwd"
+    launch "$name" ;;
   restart)
+    known "$2"
     terminate "$2"
-    setsid nohup node server.js >"$state/$2.log" 2>&1 </dev/null &
-    echo $! >"$state/$2.pid" ;;
+    launch "$2" ;;
   stop)
-    [ -f "$state/$2.pid" ] || { echo "[PM2][ERROR] Process or Namespace $2 not found" >&2; exit 1; }
+    known "$2"
     terminate "$2" ;;
   save) ;;
   jlist)
     printf '['; sep=''
-    for f in "$state"/*.pid; do
+    for f in "$state"/*.cwd; do
       [ -e "$f" ] || continue
-      name=$(basename "$f" .pid)
+      name=$(basename "$f" .cwd)
+      cwd=$(cat "$f")
       if alive "$name"; then s=online; else s=stopped; fi
-      printf '%s{"name":"%s","pm2_env":{"status":"%s"}}' "$sep" "$name" "$s"; sep=,
+      printf '%s{"name":"%s","pm2_env":{"status":"%s","pm_cwd":"%s","pm_exec_path":"%s/server.js"}}' "$sep" "$name" "$s" "$cwd" "$cwd"; sep=,
     done
     printf ']\n' ;;
   *) echo "fake pm2: unsupported: $*" >&2; exit 1 ;;
 esac
+EOF
+# A probe of an app during a deploy: every 0.1 s, "<time> <body> <HTTP status>" into /tmp/probe.log.
+on_box 'cat >/usr/local/bin/probe && chmod +x /usr/local/bin/probe' <<'EOF'
+#!/usr/bin/env bash
+: >/tmp/probe.log
+rm -f /tmp/probe.stop /tmp/probe.done
+while [ ! -e /tmp/probe.stop ]; do
+  printf '%s %s\n' "$(date +%s.%N)" "$(curl -s -m 2 -w ' %{http_code}' "$1")" >>/tmp/probe.log
+  sleep 0.1
+done
+touch /tmp/probe.done
 EOF
 # Serves /srv/site; answers 500 when index.html says BROKEN.
 on_box 'cat >/srv/static-server.js' <<'EOF'
@@ -191,13 +232,14 @@ on_box 'git config --global init.defaultBranch main && git config --global safe.
   (setsid nohup node /srv/static-server.js >/dev/null 2>&1 </dev/null &)'
 
 live() { on_box 'git -C /srv/app rev-parse HEAD'; }
+releases() { on_box 'ls /srv/app-deploy/releases | wc -l' | tr -d ' '; }
 http_code() { on_box "curl -s -o /dev/null -w '%{http_code}' $1"; }
-
-# The newest run's job script, with the lines that name the run, the person or the commit that was live removed.
-latest_job() {
-  on_box 'cat "$(ls -d ~/.deploy/runs/*/ | tail -n 1)job.sh"' |
-    sed -E '/^# deploy job /d; s/^RUN_ID=.*/RUN_ID=<run>/; s/^DEPLOYED_BY=.*/DEPLOYED_BY=<by>/; s/^EXPECTED_PREV=.*/EXPECTED_PREV=<live commit>/'
-}
+reset_pm2_calls() { on_box ': >/tmp/fake-pm2/calls.log'; }
+pm2_call_count() { on_box "awk '\$2 == \"$1\"' /tmp/fake-pm2/calls.log | wc -l" | tr -d ' '; }
+# The time of the last pm2 call of a kind, by the box's clock.
+last_pm2_call() { on_box "awk '\$2 == \"$1\" { t = \$1 } END { print t }' /tmp/fake-pm2/calls.log"; }
+start_probe() { docker exec -d -w /root "$CONTAINER" probe "$1"; sleep 0.5; }
+stop_probe() { on_box 'touch /tmp/probe.stop; for _ in $(seq 50); do [ -e /tmp/probe.done ] && exit 0; sleep 0.1; done; exit 1'; }
 
 # ------------------------------------------------------------- node-app and static-site
 
@@ -208,18 +250,36 @@ legacy_scenarios() {
 { "name": "e2e-app", "version": "1.0.0", "private": true, "scripts": { "build": "node build.js" } }
 EOF
   npm install --package-lock-only --silent
+  # The build removes its output first, then takes three seconds: built in place, the running
+  # version would answer 500 meanwhile, then the new version's text before its own restart.
   cat >build.js <<'EOF'
 const fs = require("fs");
+fs.rmSync("built.txt", { force: true });
 if (fs.existsSync("fail-build")) { console.error("build fails on purpose"); process.exit(1); }
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
 fs.writeFileSync("built.txt", fs.readFileSync("status.txt", "utf8").trim());
 EOF
+  # Answers "<version> <SECRET from .env>" with the status its build recorded; logs every start in data/.
   cat >server.js <<'EOF'
 const http = require("http"), fs = require("fs");
-http.createServer((req, res) => { const code = Number(fs.readFileSync("built.txt", "utf8")); res.writeHead(code); res.end(); })
-  .listen(4123, "127.0.0.1");
+const env = fs.readFileSync(".env", "utf8");
+const secret = (env.match(/^SECRET=(.*)$/m) || [])[1];
+// test double: a release (not the plain checkout) fails to start while .env asks for it
+if (env.includes("FAIL_IN_RELEASE") && process.cwd().includes("/releases/")) process.exit(1);
+fs.appendFileSync("data/starts.log", fs.readFileSync("version.txt", "utf8").trim() + "\n");
+http.createServer((req, res) => {
+  let code = 500, body = "";
+  try {
+    code = Number(fs.readFileSync("built.txt", "utf8"));
+    body = fs.readFileSync("version.txt", "utf8").trim() + " " + secret;
+  } catch {}
+  res.writeHead(code);
+  res.end(body);
+}).listen(4123, "127.0.0.1");
 EOF
   echo 200 >status.txt
-  printf 'built.txt\nnode_modules\n' >.gitignore
+  echo A >version.txt
+  printf 'built.txt\nnode_modules\n.env\ndata\n' >.gitignore
   cat >deploy.json <<'EOF'
 {
   "name": "e2e-app",
@@ -228,59 +288,143 @@ EOF
   "remote_path": "/srv/app",
   "health_url": "http://127.0.0.1:4123/",
   "audit_fail_on": "critical",
+  "shared": [".env", "data"],
   "processes": [
     { "pm2_name": "e2e-web", "port": 4123, "working_dir": ".", "build_cmd": "npm run build && echo \"it's built\"" }
   ]
 }
 EOF
   commit_and_push "A: initial"
-  on_box 'git clone -q file:///srv/origin/app.git /srv/app && cd /srv/app && npm ci --silent && npm run build --silent && pm2 restart e2e-web'
+  local A
+  A=$(git rev-parse HEAD)
+  # The layout from before releases: a plain checkout built in place, pm2 started inside it.
+  on_box 'git clone -q file:///srv/origin/app.git /srv/app && cd /srv/app && echo SECRET=s1 >.env && mkdir data &&
+    npm ci --silent && npm run build --silent && pm2 start --name e2e-web'
+  body() { on_box "curl -s http://127.0.0.1:4123/"; }
+  starts() { on_box 'wc -l </srv/app/data/starts.log' | tr -d ' '; }
 
-  expect_deploy "dry run" 0 --dry-run
-  echo "// B" >>server.js && commit_and_push "B: good"
+  expect_deploy "plain checkout: dry run" 0 --dry-run
+  expect_log "plain checkout: the plan says the layout is not set up" "NOT SET UP"
+  echo B >version.txt && commit_and_push "B: good"
   local B
   B=$(git rev-parse HEAD)
-  expect_deploy "good deploy" 0
-  expect_equal "good deploy: live commit" "$(live)" "$B"
-  expect_equal "good deploy: app answers" "$(http_code http://127.0.0.1:4123/)" 200
+  expect_deploy "plain checkout: deploy refuses until the setup" 1
+  expect_log "plain checkout: says how to set up" "deploy --setup-releases"
+  expect_equal "plain checkout: live commit unchanged" "$(live)" "$A"
 
-  # An app without "migrations": "offline" gets the job this tool generated before offline migrations
-  # existed, plus one branch that its jobs never take (OFFLINE_SCHEMA_DIR is only set for offline apps).
-  local ours baseline added expected_branch
-  ours=$(latest_job)
-  mkdir -p "$WORK/baseline"
-  git -C "$ROOT" archive "$BASELINE_COMMIT" | tar -x -C "$WORK/baseline"
-  if "$WORK/baseline/bin/deploy" >"$WORK/last.log" 2>&1; then pass "baseline tool redeploys the same commit (exit 0)"; else
-    fail "baseline tool redeploy"
-    sed 's/^/      /' "$WORK/last.log"
-  fi
-  baseline=$(latest_job)
-  expect_equal "online app: the job differs from the baseline's by insertions only" \
-    "$(diff <(printf '%s\n' "$baseline") <(printf '%s\n' "$ours") | grep -c '^<' || true)" 0
-  added=$(diff <(printf '%s\n' "$baseline") <(printf '%s\n' "$ours") | sed -n 's/^> //p' | grep -v '^[[:space:]]*#' | grep -v '^[[:space:]]*$' || true)
-  expected_branch=$(printf '%s\n' "OFFLINE_SCHEMA_DIR=''" '  if [ -n "${OFFLINE_SCHEMA_DIR:-}" ]; then' '    offline_release "$prev"' '    return' '  fi')
-  expect_equal "online app: the only added code is the always-empty OFFLINE_SCHEMA_DIR and the branch on it" "$added" "$expected_branch"
-  expect_equal "online app: the job has none of the offline code" \
-    "$(printf '%s\n' "$ours" | grep -c -e '^offline_preflight()' -e '^offline_entry()' | tr -d ' ')" 0
+  # ----- deploy --setup-releases
+  expect_deploy "setup: dry run" 0 --setup-releases --dry-run
+  expect_log "setup: the dry run prints the setup plan" "Plan: set up releases for e2e-app"
+  expect_equal "setup: the dry run changes nothing" "$(on_box 'test -L /srv/app || test -e /srv/app-deploy || echo plain')" plain
+  # A setup whose release does not come up healthy is undone: the plain checkout serves again.
+  on_box 'echo FAIL_IN_RELEASE=1 >>/srv/app/.env'
+  expect_deploy "setup with an unhealthy release: undone" 20 --setup-releases
+  expect_log "setup undone: says so" "UNDONE: e2e-app runs from the plain checkout"
+  expect_equal "setup undone: /srv/app is the plain checkout again" "$(on_box 'test -d /srv/app && ! test -L /srv/app && git -C /srv/app rev-parse HEAD')" "$A"
+  expect_equal "setup undone: no release and no old checkout left aside" "$(on_box 'ls /srv/app-deploy/releases | wc -l; test -e /srv/app-deploy/pre-release-checkout && echo aside' | tr -d ' ' | paste -sd' ' -)" 0
+  expect_equal "setup undone: the app answers" "$(body)" "A s1"
+  on_box 'sed -i "/FAIL_IN_RELEASE/d" /srv/app/.env'
+
+  on_box 'echo "written before the setup" >>/srv/app/data/notes.txt'
+  reset_pm2_calls
+  expect_deploy "setup, after an undone one" 0 --setup-releases
+  expect_equal "setup: /srv/app links to a release" "$(on_box 'readlink /srv/app | sed "s|/releases/.*|/releases/|"')" /srv/app-deploy/releases/
+  expect_equal "setup: the live commit is kept" "$(live)" "$A"
+  expect_equal "setup: the app answers from the release, with the shared .env" "$(body)" "A s1"
+  expect_equal "setup: .env is a link to shared/" "$(on_box 'readlink "$(readlink /srv/app)/.env"')" /srv/app-deploy/shared/.env
+  expect_equal "setup: what the app wrote before the stop is in shared/" "$(on_box 'cat /srv/app-deploy/shared/data/notes.txt')" "written before the setup"
+  expect_equal "setup: the app's start log carries on in shared/ (the first start, the undo's, this one)" "$(starts)" 3
+  expect_equal "setup: the old checkout is kept aside" "$(on_box 'git -C /srv/app-deploy/pre-release-checkout rev-parse HEAD')" "$A"
+  expect_log "setup: lists what the old checkout holds outside git" "    built.txt"
+  expect_no_log "setup: ...but not the shared paths" "    data"
+  expect_log "setup: says how to delete the old checkout" "rm -rf /srv/app-deploy/pre-release-checkout"
+  expect_equal "setup: one stop, one start" "$(pm2_call_count stop)/$(pm2_call_count restart)" "1/1"
+  expect_equal "setup: pm2 still records the path of the link" "$(on_box 'cat /tmp/fake-pm2/e2e-web.cwd')" /srv/app
+  expect_deploy "setup a second time: nothing to do" 0 --setup-releases
+  expect_log "setup a second time: says so" "set up already"
+
+  # ----- a good deploy: the old version answers, untouched, until the one restart
+  expect_deploy "dry run" 0 --dry-run
+  expect_log "dry run: names the live release" "/srv/app -> /srv/app-deploy/releases/"
+  reset_pm2_calls
+  start_probe http://127.0.0.1:4123/
+  expect_deploy "good deploy" 0
+  stop_probe
+  local restart_ts before_restart old_answers
+  restart_ts=$(last_pm2_call restart)
+  before_restart=$(on_box "awk -v r=$restart_ts '\$1 < r' /tmp/probe.log | wc -l" | tr -d ' ')
+  old_answers=$(on_box "awk -v r=$restart_ts '\$1 < r && \$2 == \"A\" && \$3 == \"s1\" && \$4 == \"200\"' /tmp/probe.log | wc -l" | tr -d ' ')
+  expect_equal "good deploy: live commit" "$(live)" "$B"
+  expect_equal "good deploy: the new version answers" "$(body)" "B s1"
+  expect_equal "good deploy: one restart, no stop" "$(pm2_call_count restart)/$(pm2_call_count stop)" "1/0"
+  expect_equal "good deploy: until the restart, every answer was the old version's, 200 ($before_restart polls)" "$old_answers" "$before_restart"
+  expect_equal "good deploy: the probe polled through the whole build (30 polls or more)" "$([ "$before_restart" -ge 30 ] && echo yes || echo "no: $before_restart")" yes
+  expect_equal "good deploy: after the restart the probe sees the new version" "$(on_box 'tail -n 1 /tmp/probe.log | cut -d" " -f2-')" "B s1 200"
+  expect_equal "good deploy: two releases (the live one and the one before it)" "$(releases)" 2
+  expect_equal "good deploy: the shared data carried over" "$(starts)" 4
+
   # An OFFLINE_SCHEMA_DIR in the remote user's environment must not turn the offline path on for an app that did not opt in.
   E2E_DOCKER_ARGS='-e OFFLINE_SCHEMA_DIR=.' expect_deploy "online app with OFFLINE_SCHEMA_DIR exported on the host" 0
-  expect_no_log "online app with OFFLINE_SCHEMA_DIR exported: no preflight ran" "preflight"
+  expect_no_log "online app with OFFLINE_SCHEMA_DIR exported: no offline preflight ran" "preflight: can the database"
+  expect_equal "redeploy: still two releases" "$(releases)" 2
+  local B_RELEASE
+  B_RELEASE=$(on_box 'readlink /srv/app')
 
-  touch fail-build && commit_and_push "C: build fails"
-  expect_deploy "failed build rolls back" 20
-  expect_equal "failed build: live commit is B again" "$(live)" "$B"
-  expect_equal "failed build: app answers" "$(http_code http://127.0.0.1:4123/)" 200
+  touch fail-build && echo C >version.txt && commit_and_push "C: build fails"
+  reset_pm2_calls
+  expect_deploy "failed build" 20
+  expect_equal "failed build: never stopped or restarted" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
+  expect_equal "failed build: the same release is live" "$(on_box 'readlink /srv/app')" "$B_RELEASE"
+  expect_equal "failed build: app answers" "$(body)" "B s1"
+  expect_equal "failed build: the failed release is removed, the live one kept" "$(releases)" 1
+  expect_equal "failed build: history says build-failed" "$(on_box 'tail -n 1 ~/.deploy/history.tsv | cut -f4')" build-failed
 
-  git rm -q fail-build && echo 500 >status.txt && commit_and_push "D: serves 500"
+  git rm -q fail-build && echo 500 >status.txt && echo D >version.txt && commit_and_push "D: serves 500"
   expect_deploy "failed health check rolls back" 20
+  expect_equal "failed health check: back on the previous release" "$(on_box 'readlink /srv/app')" "$B_RELEASE"
   expect_equal "failed health check: live commit is B again" "$(live)" "$B"
-  expect_equal "failed health check: app answers" "$(http_code http://127.0.0.1:4123/)" 200
+  expect_equal "failed health check: app answers" "$(body)" "B s1"
+  expect_equal "failed health check: nothing was rebuilt (one npm ci, the new release's)" "$(grep -c 'npm ci (in' "$WORK/last.log")" 1
+  expect_equal "failed health check: the failed release is removed" "$(releases)" 1
 
-  echo 200 >status.txt && commit_and_push "E: fixed"
+  echo 200 >status.txt && echo E >version.txt && commit_and_push "E: fixed"
+
+  # ----- refusals before anything changes
+  on_box 'cp --remove-destination /srv/app-deploy/shared/.env /srv/app/.env'
+  reset_pm2_calls
+  expect_deploy "a shared link replaced by a plain file refuses" 10
+  expect_log "...and says what happened" "is no longer the link to /srv/app-deploy/shared/.env"
+  expect_equal "...and restarts nothing" "$(pm2_call_count restart)" 0
+  on_box 'ln -sfn /srv/app-deploy/shared/.env "$(readlink /srv/app)/.env"'
+  on_box 'readlink /srv/app >/tmp/fake-pm2/e2e-web.cwd'
+  expect_deploy "a pm2 process recorded with a release's own directory refuses" 10
+  expect_log "...and says how to start it again" "--cwd /srv/app/."
+  on_box 'echo /srv/app >/tmp/fake-pm2/e2e-web.cwd'
+  jq '.shared += ["status.txt"]' deploy.json >deploy.tmp && mv deploy.tmp deploy.json && commit_and_push "E2: shares a tracked file"
+  expect_deploy "a shared path the commit tracks refuses on the Mac" 1 --dry-run
+  expect_log "...and says why" 'lists "status.txt" as shared, but commit'
+  git revert --no-edit HEAD >/dev/null && git push -q origin main
+  expect_equal "refusals: the live release is unchanged" "$(on_box 'readlink /srv/app')" "$B_RELEASE"
+
+  # ----- retention: the live release and the one before it
+  local E E_RELEASE
+  E=$(git rev-parse HEAD)
+  expect_deploy "deploy E" 0
+  E_RELEASE=$(on_box 'readlink /srv/app')
+  echo F >version.txt && commit_and_push "F"
+  expect_deploy "deploy F" 0
+  expect_equal "retention: two releases" "$(releases)" 2
+  expect_equal "retention: the one before is E's" "$(on_box "test -d $E_RELEASE && git -C $E_RELEASE rev-parse HEAD")" "$E"
+  expect_equal "retention: git lists only those two worktrees" "$(on_box 'git -C /srv/app-deploy/repo.git worktree list | grep -vc "(bare)"' | tr -d ' ')" 2
+  expect_equal "retention: the app answers F" "$(body)" "F s1"
+  local F
+  F=$(git rev-parse HEAD)
+
+  echo G >version.txt && commit_and_push "G"
   docker exec -d -w /root "$CONTAINER" bash -c 'mkdir -p ~/.deploy/locks && flock ~/.deploy/locks/e2e-app.lock sleep 15'
   sleep 1
   expect_deploy "held lock refuses" 11
-  expect_equal "held lock: live commit unchanged" "$(live)" "$B"
+  expect_equal "held lock: live commit unchanged" "$(live)" "$F"
   sleep 15
 
   echo "// local" >>server.js && git commit -qam "local only"
@@ -382,8 +526,6 @@ EOF
 
 # recover_run <run id>: runs that run's recovery; its exit code is left in $rc
 recover_run() { rc=0; on_box "bash ~/.deploy/runs/$1/job.sh --recover" >"$WORK/last.log" 2>&1 || rc=$?; }
-reset_pm2_calls() { on_box ': >/tmp/fake-pm2/calls.log'; }
-pm2_call_count() { on_box "awk '\$2 == \"$1\"' /tmp/fake-pm2/calls.log | wc -l" | tr -d ' '; }
 snapshot() { on_box offsnapshot; }
 offsql() { on_box offsql; }
 backup_dumps() { on_box 'ls ~/.deploy/backups/e2e-offline/ 2>/dev/null | grep -c "\.dump$" || true' | tr -d ' '; }
@@ -432,7 +574,12 @@ const { Client } = require("pg");
 process.loadEnvFile(".env");
 const column = fs.readFileSync("column.txt", "utf8").trim();
 const status = Number(fs.readFileSync("built.txt", "utf8"));
-if (fs.existsSync("sabotage-rollback")) fs.writeFileSync("fail-build", ""); // test double: the code rollback's build will fail
+if (fs.existsSync("sabotage-rollback")) { // test double: every other release now fails its health check
+  const releases = path.dirname(process.cwd());
+  for (const release of fs.readdirSync(releases)) {
+    if (path.join(releases, release) !== process.cwd()) fs.writeFileSync(path.join(releases, release, "built.txt"), "500");
+  }
+}
 if (fs.existsSync("sabotage-backup")) { // test double: something damages the backups while this version starts
   const dir = path.join(os.homedir(), ".deploy/backups/e2e-offline");
   const good = path.join(os.homedir(), "good-dumps"); // the test keeps a good copy to hand back
@@ -470,6 +617,7 @@ EOF
   "remote_path": "/srv/offapp",
   "health_url": "http://127.0.0.1:4125/",
   "audit_fail_on": "critical",
+  "shared": [".env"],
   "processes": [
     { "pm2_name": "e2e-off", "port": 4125, "working_dir": ".", "build_cmd": "npm run build", "prisma_schema_dir": ".", "migrations": "offline" }
   ]
@@ -480,9 +628,14 @@ EOF
   on_box 'cat >/srv/offapp/.env' <<EOF
 DATABASE_URL="postgresql://appuser:$DB_PASSWORD_ENCODED@127.0.0.1:5432/offdb?schema=public&connection_limit=5"
 EOF
-  on_box 'cd /srv/offapp && cp .env /root/env.good && npm ci --silent --no-audit --no-fund && npx prisma migrate deploy >/dev/null && npm run build --silent && pm2 restart e2e-off'
+  on_box 'cd /srv/offapp && cp .env /root/env.good && npm ci --silent --no-audit --no-fund && npx prisma migrate deploy >/dev/null && npm run build --silent && pm2 start --name e2e-off'
   live_off() { on_box 'git -C /srv/offapp rev-parse HEAD'; }
   expect_equal "offline app: starts healthy on the initial schema" "$(http_code http://127.0.0.1:4125/)" 200
+  expect_deploy "offline app: setup of the releases" 0 --setup-releases
+  expect_equal "offline app: .env is shared" "$(on_box 'readlink "$(readlink /srv/offapp)/.env"')" /srv/offapp-deploy/shared/.env
+  expect_equal "offline app: healthy after the setup" "$(http_code http://127.0.0.1:4125/)" 200
+  # The .env every release reads; edited here, never through the link (sed -i would replace the link).
+  local ENV_FILE=/srv/offapp-deploy/shared/.env
 
   # ----- the dry run
   local runs_before
@@ -572,6 +725,7 @@ EOF
   expect_equal "second migration fails: no table of the failed release" "$(offsql <<<"select count(*) from pg_tables where tablename = 'Extra'")" 0
   expect_equal "second migration fails: no type of the failed release" "$(offsql <<<"select count(*) from pg_type where typname = 'Kind'")" 0
   expect_equal "second migration fails: live commit is O3 again" "$(live_off)" "$O3"
+  expect_equal "second migration fails: nothing was rebuilt (one npm ci, the new release's)" "$(grep -c 'npm ci (in' "$WORK/last.log")" 1
   expect_equal "second migration fails: previous code healthy" "$(http_code http://127.0.0.1:4125/)" 200
   expect_equal "second migration fails: the dump is kept" "$(backup_dumps)" 2
 
@@ -616,7 +770,7 @@ EOF
   before=$(snapshot)
   reset_pm2_calls
   expect_deploy "offline, build fails: rolled back" 20
-  expect_equal "build fails: the app was never stopped" "$(pm2_call_count stop)" 0
+  expect_equal "build fails: the app was never stopped or restarted" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
   expect_equal "build fails: database untouched" "$(snapshot)" "$before"
   expect_equal "build fails: live commit is O3 again" "$(live_off)" "$O3"
   expect_equal "build fails: previous code healthy" "$(http_code http://127.0.0.1:4125/)" 200
@@ -655,13 +809,13 @@ EOF
   offsql <<<"delete from _prisma_migrations where id = 'failed-one'"
   untouched "a failed migration is already recorded"
 
-  on_box 'sed -i "s/connection_limit=5/connection_limit=5\&sslcert=x/" /srv/offapp/.env'
+  on_box "sed -i 's/connection_limit=5/connection_limit=5\&sslcert=x/' $ENV_FILE"
   refusal "a DATABASE_URL parameter the tools cannot honour" 'has the parameter "sslcert"'
-  on_box 'cp /root/env.good /srv/offapp/.env'
+  on_box "cp /root/env.good $ENV_FILE"
 
-  on_box 'sed -i "s/?schema=public/?schema=other/" /srv/offapp/.env'
+  on_box "sed -i 's/?schema=public/?schema=other/' $ENV_FILE"
   refusal "a schema other than public in DATABASE_URL" "only the public schema is supported"
-  on_box 'cp /root/env.good /srv/offapp/.env'
+  on_box "cp /root/env.good $ENV_FILE"
   untouched "a bad DATABASE_URL"
 
   on_box "su postgres -c 'psql -X -q -c \"GRANT CONNECT ON DATABASE postgres TO appuser\"'"
@@ -732,13 +886,13 @@ EOF
   echo 'ALTER TABLE "Audit" ADD COLUMN "late" TEXT;' >prisma/migrations/20260108000000_rbk/migration.sql
   echo 500 >status.txt
   touch sabotage-rollback
-  commit_and_push "O8b: serves 500 and makes the rollback build fail"
+  commit_and_push "O8b: serves 500 and makes the previous release fail its health check"
   before=$(snapshot)
   expect_deploy "offline, restore works but the code rollback fails" 30
   expect_log "rollback fails: the restore had worked" "RESTORED: the database is back"
   expect_log "rollback fails: says the code rollback failed" "the code rollback failed"
   expect_log "rollback fails: prints the recover command" "job.sh --recover"
-  expect_log "rollback fails: reports the process state" "e2e-off: stopped"
+  expect_log "rollback fails: reports the process state" "e2e-off: online"
   expect_equal "rollback fails: database exact" "$(snapshot)" "$before"
   local run_id dump_name after_failure rc
   run_id=$(on_box 'basename "$(ls -d ~/.deploy/runs/*/ | tail -n 1)"')
@@ -749,18 +903,18 @@ EOF
   expect_log "an open recovery blocks the next release: names the way out" "delete /root/.deploy/state/e2e-offline.recovery"
   expect_equal "an open recovery blocks the next release: nothing stopped or restarted" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
   expect_equal "an open recovery blocks the next release: database unchanged" "$(snapshot)" "$before"
-  on_box 'sed -i "s/@127.0.0.1/@localhost/" /srv/offapp/.env'
+  on_box "sed -i 's/@127.0.0.1/@localhost/' $ENV_FILE"
   recover_run "$run_id"
   expect_equal "recover with another database in .env: refused (exit 10)" "$rc" 10
   expect_log "recover with another database in .env: says why" "not the database that was backed up"
-  on_box 'cp /root/env.good /srv/offapp/.env'
+  on_box "cp /root/env.good $ENV_FILE"
   on_box "mv ~/.deploy/backups/e2e-offline/$run_id.dump /root/dump.away"
   recover_run "$run_id"
   expect_equal "recover with the dump missing: refused (exit 10)" "$rc" 10
   expect_log "recover with the dump missing: says why" "does not exist"
   on_box "mv /root/dump.away ~/.deploy/backups/e2e-offline/$run_id.dump"
-  expect_equal "recover refusals: the app was left stopped, as it was" "$(on_box 'pm2 jlist' | grep -c '"status":"stopped"')" 1
-  on_box 'rm /srv/offapp/fail-build'
+  expect_equal "recover refusals: the app was left as it was (running the previous release)" "$(on_box 'pm2 jlist' | grep -c '"status":"online"')" 1
+  on_box "echo 200 >\"\$(cat ~/.deploy/runs/$run_id/recovery/prev-release)/built.txt\""
   recover_run "$run_id"
   expect_equal "recover after the cause is fixed: exit 20" "$rc" 20
   expect_equal "recover: database exact" "$(snapshot)" "$before"
@@ -820,7 +974,6 @@ EOF
   # entry at the end of its ACL: the same privileges in another order. That must not fail the verification.
   git rm -q sabotage-backup
   echo 200 >status.txt
-  on_box 'rm -f /srv/offapp/fail-build' # the rollback's build must not be blocked by an earlier test double
   on_box "su postgres -c 'psql -X -q -v ON_ERROR_STOP=1 -d offdb'" <<'SQL'
 CREATE ROLE reader NOLOGIN;
 GRANT USAGE, CREATE ON SCHEMA public TO appuser;

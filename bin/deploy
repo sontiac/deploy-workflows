@@ -14,14 +14,19 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: deploy [--dry-run] [--skip-security]
+       deploy --setup-releases [--dry-run]
 
 Deploys origin/main of the git repository you are in, as described by the
 deploy.json committed on origin/main.
 
-  --dry-run         Print the plan (what would ship, what production runs now,
-                    every step) and stop. Changes nothing.
-  --skip-security   Skip npm audit and gitleaks. Emergencies only.
-  -h, --help        Show this help.
+  --dry-run          Print the plan (what would ship, what production runs now,
+                     every step) and stop. Changes nothing.
+  --skip-security    Skip npm audit and gitleaks. Emergencies only.
+  --setup-releases   node-app only, once per app: move the plain checkout on the
+                     host to the release layout (README.md, "Releases"), keeping
+                     the commit that is live. Ships no new code. Does nothing
+                     when the app is set up already.
+  -h, --help         Show this help.
 
 Exit codes:
    0  deployed and healthy
@@ -75,10 +80,12 @@ remote() { ssh "${SSH_OPTS[@]}" "$HOST" "$@"; }
 
 DRY_RUN=false
 SKIP_SECURITY=false
+MODE=deploy
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) DRY_RUN=true ;;
     --skip-security) SKIP_SECURITY=true ;;
+    --setup-releases) MODE=setup ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; exit "$EXIT_LOCAL_REFUSAL" ;;
   esac
@@ -123,7 +130,12 @@ if [ "$TYPE" = node-app ]; then
   AUDIT_DIRS=$(cfg '[.processes[].working_dir] | unique | .[]')
   # validate-config.jq guarantees that an app with an offline process has exactly one prisma_schema_dir.
   OFFLINE_SCHEMA_DIR=$(cfg '[.processes[] | select(.migrations == "offline") | .prisma_schema_dir] | first // ""')
+  SHARED_COUNT=$(cfg '.shared | length')
+  SHARED_LIST=$(cfg '.shared | join(" ")')
+  # Where the releases live on the host, next to remote_path (lib/remote/node-app.sh has the layout).
+  APP_HOME="$REMOTE_PATH-deploy"
 else
+  [ "$MODE" = deploy ] || die "--setup-releases is for node-app only; $NAME is a $TYPE"
   require_commands rsync
   AUDIT_DIRS=$(cfg .working_dir)
 fi
@@ -131,8 +143,24 @@ fi
 # ---------------------------------------------------------------- production now
 
 if [ "$TYPE" = node-app ]; then
-  PROD=$(remote "git -C $(printf '%q' "$REMOTE_PATH") rev-parse HEAD") ||
+  # Two lines: the live commit, then the layout ("plain" checkout, or the release the link points at).
+  live_state=$(remote "p=$(printf '%q' "$REMOTE_PATH"); git -C \"\$p\" rev-parse HEAD && if [ -L \"\$p\" ]; then readlink \"\$p\"; else echo plain; fi") ||
     die "could not read the deployed commit at $HOST:$REMOTE_PATH"
+  PROD=$(sed -n 1p <<<"$live_state")
+  LAYOUT=$(sed -n 2p <<<"$live_state")
+  [[ $PROD =~ ^[0-9a-f]{40}$ ]] || die "could not read the deployed commit at $HOST:$REMOTE_PATH (got: $PROD)"
+  if [ "$MODE" = setup ]; then
+    # The setup rebuilds the live commit in the new layout; deploy.json (for "shared") comes from origin/main.
+    SHA=$PROD
+    SKIP_SECURITY=true
+  fi
+  # The commit built must not track a shared path: the release links it from the shared directory instead.
+  for ((i = 0; i < SHARED_COUNT; i++)); do
+    path=$(cfg ".shared[$i]")
+    if git cat-file -e "$SHA^{commit}" 2>/dev/null && [ -n "$(git ls-tree --name-only "$SHA" -- "$path")" ]; then
+      die "$CONFIG_FILE lists \"$path\" as shared, but commit ${SHA:0:12} tracks it; shared paths must stay out of git"
+    fi
+  done
 else
   PROD=$(remote "cat \"\$HOME/.deploy/state/$NAME.commit\" 2>/dev/null || echo unknown") ||
     die "could not reach $HOST"
@@ -142,89 +170,130 @@ fi
 
 describe_commit() { git log -1 --format='%h %s (%an, %ad)' --date=short "$1"; }
 
-heading "Plan: $NAME ($TYPE) on $HOST:$REMOTE_PATH"
-field "Deploying" "origin/$DEPLOY_BRANCH $(describe_commit "$SHA")"
-if [ "$PROD" = unknown ]; then
-  field "Live now" "unknown (no deploy by this tool recorded yet)"
-elif ! git cat-file -e "$PROD^{commit}" 2>/dev/null; then
-  field "Live now" "$PROD (not in this clone)"
-  say "  WARNING: the live commit is unknown here; its relation to origin/$DEPLOY_BRANCH cannot be checked."
-elif [ "$PROD" = "$SHA" ]; then
-  field "Live now" "the same commit; this is a redeploy"
-else
-  field "Live now" "$(describe_commit "$PROD")"
-  if git merge-base --is-ancestor "$PROD" "$SHA"; then
-    field "New" "$(git rev-list --count "$PROD..$SHA") commit(s):"
-    git log -n 20 --format='               %h %s' "$PROD..$SHA"
-  else
-    say "  WARNING: the live commit is not an ancestor of origin/$DEPLOY_BRANCH; deploying replaces"
-    say "           code that origin/$DEPLOY_BRANCH does not contain."
+# The plan of deploy --setup-releases; exits when there is nothing to do.
+plan_setup() {
+  heading "Plan: set up releases for $NAME ($TYPE) on $HOST:$REMOTE_PATH"
+  if [ "$LAYOUT" != plain ]; then
+    field "Layout" "set up already: $REMOTE_PATH -> $LAYOUT"
+    heading "Nothing to do."
+    exit "$EXIT_OK"
   fi
-fi
-
-branch=$(git rev-parse --abbrev-ref HEAD)
-[ "$branch" = "$DEPLOY_BRANCH" ] || say "  Note: you are on branch '$branch'. deploy ships origin/$DEPLOY_BRANCH, not your working tree."
-[ -z "$(git status --porcelain)" ] || say "  Note: uncommitted changes in this checkout are not deployed."
-if [ -f "$CONFIG_FILE" ] && ! git diff --quiet "$SHA" -- "$CONFIG_FILE" 2>/dev/null; then
-  say "  Note: your working-tree $CONFIG_FILE differs from origin/$DEPLOY_BRANCH's; deploy uses origin/$DEPLOY_BRANCH's."
-fi
-
-if [ "$SKIP_SECURITY" = true ]; then
-  field "Checks" "SKIPPED (--skip-security)"
-else
-  field "Checks" "npm audit --omit=dev (fails on $AUDIT_FAIL_ON) in: $(paste -sd ' ' - <<<"$AUDIT_DIRS")"
-  if command -v gitleaks >/dev/null 2>&1; then
-    field "" "gitleaks secret scan of the commit's files"
-  else
-    field "" "gitleaks is NOT installed: secret scan will be skipped (brew install gitleaks)"
-  fi
-fi
-
-if [ "$TYPE" = node-app ] && [ -n "$OFFLINE_SCHEMA_DIR" ]; then
-  say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock, detached from this terminal."
-  say "  Migrations are OFFLINE: they run in a short pause, with a database backup you can roll back to."
-  say "    1. preflight; refuses, changing nothing, unless the backup can be restored without a superuser:"
-  say "       pg_dump, pg_restore, psql present; DATABASE_URL from $OFFLINE_SCHEMA_DIR/.env answers; schema public only,"
-  say "       no extension, every object owned by the connecting role; free space >= 3x the database; a trial dump lists"
-  say "    2. git fetch + reset to ${SHA:0:12}; per process, with the old version still serving and no migration run:"
-  for ((i = 0; i < PROC_COUNT; i++)); do
-    p=".processes[$i]"
-    say "       $(cfg "$p.pm2_name"): npm ci in $(cfg "$p.working_dir"), build: $(cfg "$p.build_cmd")"
-  done
-  say "       a failed step here resets to the previous commit; the database was never touched"
-  say "    3. prisma migrate status in $OFFLINE_SCHEMA_DIR. Nothing pending: pm2 restart $(cfg '[.processes[].pm2_name] | join(", ")') --update-env, no pause, no backup"
-  say "       Pending: the pause. pm2 stop every process; dump the database to ~/.deploy/backups/$NAME/<run>.dump"
-  say "       (the newest 5 are kept) with its schema fingerprint and row counts; prisma migrate deploy in $OFFLINE_SCHEMA_DIR;"
-  say "       pm2 start every process; pm2 save"
-  say "    4. health: $HEALTH_URL answers 2xx/3xx, every process online with its port"
-  say "       ($(cfg '[.processes[] | "\(.pm2_name) :\(.port)"] | join(", ")')) open; 6 tries, 5s apart"
-  say "    5. on any failure after the backup: stop the processes, restore the dump in one transaction, check the"
-  say "       restored schema and row counts equal the dump's, then reset to the previous commit, npm ci, build, restart."
-  say "       If the restore fails, nothing is started and the log prints the one command that finishes the job (job.sh --recover, exit 30)."
-elif [ "$TYPE" = node-app ]; then
+  if git cat-file -e "$SHA^{commit}" 2>/dev/null; then field "Keeps" "the live commit $(describe_commit "$SHA")"; else field "Keeps" "the live commit $SHA (not in this clone)"; fi
+  field "Shared" "${SHARED_LIST:-none} (from deploy.json on origin/$DEPLOY_BRANCH)"
   say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock, detached from this terminal:"
-  say "    git fetch + reset to ${SHA:0:12}"
-  for ((i = 0; i < PROC_COUNT; i++)); do
-    p=".processes[$i]"
-    migrate=$(cfg "$p.prisma_schema_dir // empty | \", prisma migrate deploy in \" + .")
-    say "    $(cfg "$p.pm2_name"): npm ci in $(cfg "$p.working_dir")$migrate, build: $(cfg "$p.build_cmd")"
-  done
-  say "    pm2 restart $(cfg '[.processes[].pm2_name] | join(", ")') --update-env; pm2 save"
-  say "    health: $HEALTH_URL answers 2xx/3xx, every process online with its port"
-  say "            ($(cfg '[.processes[] | "\(.pm2_name) :\(.port)"] | join(", ")')) open; 6 tries, 5s apart"
-  say "    on any failure after the reset: reset to the previous commit, npm ci, build, restart"
-else
-  say "  On this Mac: npm ci + $(cfg .build_cmd) in a clean export of ${SHA:0:12} ($(cfg .working_dir)), upload $(cfg .dist_dir)/"
-  say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock:"
-  say "    keep a copy of the live files, publish the new ones (rsync --delete)"
-  say "    health: $HEALTH_URL answers 2xx/3xx; 6 tries, 5s apart"
-  say "    on failure: restore the previous files"
-fi
+  say "    1. checks: $REMOTE_PATH is a plain checkout on ${SHA:0:12} with an origin; every shared path exists in it;"
+  say "       pm2 runs $(cfg '[.processes[].pm2_name] | join(", ")') from $REMOTE_PATH; enough free space"
+  say "    2. create $APP_HOME/: repo.git (bare, origin as the checkout's), fetch ${SHA:0:12}, copy the shared paths to shared/"
+  say "    3. build release $APP_HOME/releases/<run> from ${SHA:0:12} (git worktree, shared paths linked, per process"
+  say "       npm ci and build, no migrations); the checkout keeps serving, untouched. A failure removes the release."
+  say "    4. the switch: pm2 stop; copy the shared paths again (nothing is written while stopped); move the checkout to"
+  say "       $APP_HOME/pre-release-checkout; link $REMOTE_PATH to the release; pm2 restart; pm2 save"
+  say "    5. health: $HEALTH_URL answers 2xx/3xx, every process online with its port open; 6 tries, 5s apart"
+  say "    6. on failure after the stop: remove the link, move the checkout back, restart it (exit 20)"
+  say "  It lists what the old checkout holds outside git (left in pre-release-checkout; delete it by hand once checked)."
+  say "  No security checks: no new code ships."
+}
+
+plan_deploy() {
+  local i p migrate branch
+  heading "Plan: $NAME ($TYPE) on $HOST:$REMOTE_PATH"
+  field "Deploying" "origin/$DEPLOY_BRANCH $(describe_commit "$SHA")"
+  if [ "$PROD" = unknown ]; then
+    field "Live now" "unknown (no deploy by this tool recorded yet)"
+  elif ! git cat-file -e "$PROD^{commit}" 2>/dev/null; then
+    field "Live now" "$PROD (not in this clone)"
+    say "  WARNING: the live commit is unknown here; its relation to origin/$DEPLOY_BRANCH cannot be checked."
+  elif [ "$PROD" = "$SHA" ]; then
+    field "Live now" "the same commit; this is a redeploy"
+  else
+    field "Live now" "$(describe_commit "$PROD")"
+    if git merge-base --is-ancestor "$PROD" "$SHA"; then
+      field "New" "$(git rev-list --count "$PROD..$SHA") commit(s):"
+      git log -n 20 --format='               %h %s' "$PROD..$SHA"
+    else
+      say "  WARNING: the live commit is not an ancestor of origin/$DEPLOY_BRANCH; deploying replaces"
+      say "           code that origin/$DEPLOY_BRANCH does not contain."
+    fi
+  fi
+
+  branch=$(git rev-parse --abbrev-ref HEAD)
+  [ "$branch" = "$DEPLOY_BRANCH" ] || say "  Note: you are on branch '$branch'. deploy ships origin/$DEPLOY_BRANCH, not your working tree."
+  [ -z "$(git status --porcelain)" ] || say "  Note: uncommitted changes in this checkout are not deployed."
+  if [ -f "$CONFIG_FILE" ] && ! git diff --quiet "$SHA" -- "$CONFIG_FILE" 2>/dev/null; then
+    say "  Note: your working-tree $CONFIG_FILE differs from origin/$DEPLOY_BRANCH's; deploy uses origin/$DEPLOY_BRANCH's."
+  fi
+
+  if [ "$SKIP_SECURITY" = true ]; then
+    field "Checks" "SKIPPED (--skip-security)"
+  else
+    field "Checks" "npm audit --omit=dev (fails on $AUDIT_FAIL_ON) in: $(paste -sd ' ' - <<<"$AUDIT_DIRS")"
+    if command -v gitleaks >/dev/null 2>&1; then
+      field "" "gitleaks secret scan of the commit's files"
+    else
+      field "" "gitleaks is NOT installed: secret scan will be skipped (brew install gitleaks)"
+    fi
+  fi
+
+  if [ "$TYPE" = node-app ]; then
+    if [ "$LAYOUT" = plain ]; then
+      field "Layout" "NOT SET UP: $REMOTE_PATH is a plain checkout. Run deploy --setup-releases once first."
+    else
+      field "Layout" "$REMOTE_PATH -> $LAYOUT"
+    fi
+    field "Shared" "${SHARED_LIST:-none} (in $APP_HOME/shared, linked into every release)"
+    say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock, detached from this terminal:"
+    say "    1. preflight; refuses, changing nothing, unless $REMOTE_PATH links to a release, every shared path is in"
+    say "       place and still linked, pm2 restarts every process from $REMOTE_PATH, and there is room for a release"
+    if [ -n "$OFFLINE_SCHEMA_DIR" ]; then
+      say "       Migrations are OFFLINE (a short pause, with a database backup to roll back to); the preflight also needs"
+      say "       pg_dump, pg_restore, psql; DATABASE_URL from the shared $OFFLINE_SCHEMA_DIR/.env answers; schema public only,"
+      say "       no extension, every object owned by the connecting role; free space >= 3x the database; a trial dump lists"
+    fi
+    say "    2. remove releases older than the live one; build the new release $APP_HOME/releases/<run> from ${SHA:0:12}"
+    say "       (git worktree, shared paths linked). The live version keeps serving, untouched. Per process:"
+    for ((i = 0; i < PROC_COUNT; i++)); do
+      p=".processes[$i]"
+      if [ -n "$OFFLINE_SCHEMA_DIR" ]; then migrate=""; else migrate=$(cfg "$p.prisma_schema_dir // empty | \", prisma migrate deploy in \" + ."); fi
+      say "       $(cfg "$p.pm2_name"): npm ci in $(cfg "$p.working_dir")$migrate, build: $(cfg "$p.build_cmd")"
+    done
+    say "       A failure here removes the new release; nothing else changed (exit 20)."
+    if [ -n "$OFFLINE_SCHEMA_DIR" ]; then
+      say "    3. prisma migrate status in $OFFLINE_SCHEMA_DIR of the new release. Nothing pending: the switch below, no pause, no backup."
+      say "       Pending: the pause. pm2 stop every process; dump the database to ~/.deploy/backups/$NAME/<run>.dump"
+      say "       (the newest 5 are kept) with its schema fingerprint and row counts; prisma migrate deploy (the new release's)"
+    else
+      say "    3. (online migrations ran in step 2, while the old version served)"
+    fi
+    say "    4. the switch: point $REMOTE_PATH at the new release (one rename); pm2 restart $(cfg '[.processes[].pm2_name] | join(", ")') --update-env; pm2 save"
+    say "    5. health: $HEALTH_URL answers 2xx/3xx, every process online with its port"
+    say "       ($(cfg '[.processes[] | "\(.pm2_name) :\(.port)"] | join(", ")')) open; 6 tries, 5s apart"
+    say "       Healthy: the new release and the one before it are kept, older ones removed."
+    if [ -n "$OFFLINE_SCHEMA_DIR" ]; then
+      say "    6. on any failure after the backup: stop the processes, restore the dump in one transaction, check the"
+      say "       restored schema and row counts equal the dump's, then point $REMOTE_PATH back at the previous release"
+      say "       (still built, nothing is rebuilt) and restart it. Before the backup: the same without the restore."
+      say "       If the restore fails, nothing is started and the log prints the one command that finishes the job (job.sh --recover, exit 30)."
+    else
+      say "    6. on failure after the switch: point $REMOTE_PATH back at the previous release (still built, nothing is"
+      say "       rebuilt) and restart it. Migrations are not reverted."
+    fi
+  else
+    say "  On this Mac: npm ci + $(cfg .build_cmd) in a clean export of ${SHA:0:12} ($(cfg .working_dir)), upload $(cfg .dist_dir)/"
+    say "  On $HOST, holding the lock ~/.deploy/locks/$NAME.lock:"
+    say "    keep a copy of the live files, publish the new ones (rsync --delete)"
+    say "    health: $HEALTH_URL answers 2xx/3xx; 6 tries, 5s apart"
+    say "    on failure: restore the previous files"
+  fi
+}
+
+if [ "$MODE" = setup ]; then plan_setup; else plan_deploy; fi
 
 if [ "$DRY_RUN" = true ]; then
   heading "Dry run: nothing was changed."
   exit "$EXIT_OK"
 fi
+[ "$MODE" = setup ] || [ "$TYPE" != node-app ] || [ "$LAYOUT" != plain ] ||
+  die "$HOST:$REMOTE_PATH is a plain checkout. Set up the release layout once with: deploy --setup-releases (nothing was deployed)"
 
 # ---------------------------------------------------------------- local work
 
@@ -232,9 +301,12 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/deploy-$NAME.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 EXPORT="$WORK/src"
 mkdir -p "$EXPORT"
-git archive "$SHA" | tar -x -C "$EXPORT"
+# The setup ships no new code: nothing to check or build here (and the live commit may not be in this clone).
+[ "$MODE" = setup ] || git archive "$SHA" | tar -x -C "$EXPORT"
 
-if [ "$SKIP_SECURITY" = true ]; then
+if [ "$MODE" = setup ]; then
+  heading "Security checks: none (the setup ships no new code)"
+elif [ "$SKIP_SECURITY" = true ]; then
   heading "Security checks SKIPPED (--skip-security)"
 else
   heading "Security checks"
@@ -290,6 +362,11 @@ compose_job() {
   printf 'HEALTH_URL=%q\n' "$HEALTH_URL"
   printf 'DEPLOYED_BY=%q\n' "$(id -un)@$(hostname -s) ($REPO)"
   if [ "$TYPE" = node-app ]; then
+    printf 'MODE=%q\n' "$MODE"
+    printf 'SHARED_PATHS=()\n'
+    for ((i = 0; i < SHARED_COUNT; i++)); do
+      printf 'SHARED_PATHS+=(%q)\n' "$(cfg ".shared[$i]")"
+    done
     printf 'PROC_NAMES=() PROC_PORTS=() PROC_DIRS=() PROC_BUILDS=() PROC_PRISMA=()\n'
     for ((i = 0; i < PROC_COUNT; i++)); do
       p=".processes[$i]"
@@ -338,10 +415,14 @@ trap - INT
 
 printf '\n'
 case $rc in
-  "$EXIT_OK") say "deploy: $NAME is live on ${SHA:0:12}." ;;
+  "$EXIT_OK")
+    if [ "$MODE" = setup ]; then say "deploy: $NAME runs from a release on ${SHA:0:12}. The old checkout is in $APP_HOME/pre-release-checkout (see the log)."
+    else say "deploy: $NAME is live on ${SHA:0:12}."; fi ;;
   "$EXIT_REFUSED") say "deploy: refused on $HOST; production was not changed (reason above)." ;;
   "$EXIT_LOCKED") say "deploy: another deploy of $NAME is running; production was not changed by this run. Try again once it ends." ;;
-  "$EXIT_ROLLED_BACK") say "deploy: FAILED and rolled back. $NAME is healthy on the previous version; ${SHA:0:12} is not live." ;;
+  "$EXIT_ROLLED_BACK")
+    if [ "$MODE" = setup ]; then say "deploy: the setup FAILED; $NAME runs from its plain checkout as before (reason above)."
+    else say "deploy: FAILED and rolled back. $NAME is healthy on the previous version; ${SHA:0:12} is not live."; fi ;;
   "$EXIT_ROLLBACK_FAILED")
     say "deploy: FAILED and the ROLLBACK FAILED. $NAME may be down. Act now: ssh $HOST, pm2 status, read the log above."
     [ -z "$OFFLINE_SCHEMA_DIR" ] || say "         (If the database restore failed, nothing was started on purpose; the log has the backup path and the one command that finishes the job: bash ~/$RUN_DIR_REMOTE/job.sh --recover on $HOST.)" ;;

@@ -9,13 +9,14 @@
 #
 #   preflight   refuse, before anything changes, unless the database can be
 #               backed up and restored by the role the app connects as
-#   build       reset and build every process WITHOUT migrating; the old
-#               version keeps serving
-#   status      `prisma migrate status`: nothing pending -> restart, no pause
+#   build       build the new release WITHOUT migrating; the live version
+#               keeps serving, untouched
+#   status      `prisma migrate status`: nothing pending -> switch and restart, no pause
 #   the pause   pending -> stop every process, dump the database, migrate,
-#               start the new version, health check
+#               switch to the new release, start it, health check
 #   failure     once the dump exists, any failure restores it in one
-#               transaction, verifies the result, then rolls the code back
+#               transaction, verifies the result, then points the link back at
+#               the previous release (still built) and starts it
 #
 # Extra parameter from the generated header:
 #   OFFLINE_SCHEMA_DIR   the prisma_schema_dir of the offline processes (one database)
@@ -29,11 +30,12 @@ FINGERPRINT_RESTRICT_KEY=deploy
 DB_URL="" DB_HOST="" DB_PORT="" DB_USER="" DB_PASSWORD="" DB_NAME="" DB_SSLMODE=""
 # What the database looked like when it was dumped, filled in by dump_database.
 DB_FINGERPRINT="" DB_ROW_COUNTS="" DB_SEQUENCES=""
-# The schema file (or directory) the preflight checked; prisma is told to use exactly it.
-OFFLINE_SCHEMA_PATH=""
+# The schema file (or directory) the preflight checked, relative to the repository root; prisma is
+# told to use exactly it, in the new release.
+OFFLINE_SCHEMA_REL=""
 
-# Reads DATABASE_URL from the .env in the schema directory, the way prisma
-# does, and prints it as NUL-terminated fields: url, host, port, user,
+# Reads DATABASE_URL from the .env in the schema directory (a shared path, so
+# the live release and the new one read the same file), the way prisma does, and prints it as NUL-terminated fields: url, host, port, user,
 # password, database, sslmode. Refuses (exit 2, reason on stderr) what the
 # PostgreSQL tools could not be given the same way prisma reads it.
 read -r -d '' DATABASE_URL_READER <<'JS'
@@ -83,7 +85,7 @@ process.stdout.write([url, host, parsed.port || "5432", user, password, database
 JS
 
 load_database_url() {
-  local env_file="$REMOTE_PATH/$OFFLINE_SCHEMA_DIR/.env" fields_file="$RUN_DIR/database-url.fields" rc
+  local env_file="$SHARED_DIR/$OFFLINE_SCHEMA_DIR/.env" fields_file="$RUN_DIR/database-url.fields" rc
   local -a fields
   # The password passes through a mode-600 file, never an argument or the log.
   (umask 077 && node -e "$DATABASE_URL_READER" "$env_file" >"$fields_file")
@@ -114,12 +116,13 @@ db_tool() {
 # One query, one value on stdout.
 sql() { db_tool psql -X -w -q -A -t -v ON_ERROR_STOP=1 -c "$1"; }
 
-# Prisma gets exactly the URL the PostgreSQL tools were built from, so the
-# backup and the migrations always target the same database.
+# Prisma (the new release's, with its migrations) gets exactly the URL the
+# PostgreSQL tools were built from, so the backup and the migrations always
+# target the same database.
 prisma_tool() {
   (
     export DATABASE_URL=$DB_URL
-    cd "$REMOTE_PATH/$OFFLINE_SCHEMA_DIR" && exec npx prisma "$@"
+    cd "$NEW_RELEASE/$OFFLINE_SCHEMA_DIR" && exec npx prisma "$@" --schema "$NEW_RELEASE/$OFFLINE_SCHEMA_REL"
   )
 }
 
@@ -204,22 +207,22 @@ check_prisma_schema() {
   local -a files=()
   [ "$OFFLINE_SCHEMA_DIR" != . ] || prefix=""
 
-  if git -C "$REMOTE_PATH" ls-tree --name-only "$SHA" ${prefix:+"$prefix"} | grep -Eq '(^|/)prisma\.config\.[a-z]+$'; then
+  if git -C "$REPO_DIR" ls-tree --name-only "$SHA" ${prefix:+"$prefix"} | grep -Eq '(^|/)prisma\.config\.[a-z]+$'; then
     log "PREFLIGHT: a prisma.config file exists in $OFFLINE_SCHEMA_DIR; it can change the schema and the datasource, which this tool does not follow"
     return 1
   fi
-  if git -C "$REMOTE_PATH" ls-tree --name-only "$SHA" "${prefix}.config/" | grep -Eq '(^|/)prisma\.[a-z]+$'; then
+  if git -C "$REPO_DIR" ls-tree --name-only "$SHA" "${prefix}.config/" | grep -Eq '(^|/)prisma\.[a-z]+$'; then
     log "PREFLIGHT: a .config/prisma file exists in $OFFLINE_SCHEMA_DIR; it can change the schema and the datasource, which this tool does not follow"
     return 1
   fi
-  setting=$(git -C "$REMOTE_PATH" show "$SHA:${prefix}package.json" 2>/dev/null | node -e "$PRISMA_SCHEMA_SETTING") ||
+  setting=$(git -C "$REPO_DIR" show "$SHA:${prefix}package.json" 2>/dev/null | node -e "$PRISMA_SCHEMA_SETTING") ||
     { log "PREFLIGHT: could not read package.json in $OFFLINE_SCHEMA_DIR"; return 1; }
   if [ -n "$setting" ]; then
     path="$prefix$setting"
     existing=1
   else
     for candidate in "${prefix}prisma/schema.prisma" "${prefix}schema.prisma" "${prefix}prisma/schema"; do
-      if git -C "$REMOTE_PATH" cat-file -e "$SHA:$candidate" 2>/dev/null; then
+      if git -C "$REPO_DIR" cat-file -e "$SHA:$candidate" 2>/dev/null; then
         path=$candidate
         existing=$((existing + 1))
       fi
@@ -227,16 +230,16 @@ check_prisma_schema() {
   fi
   [ "$existing" -eq 1 ] || { log "PREFLIGHT: found $existing Prisma schema locations in $OFFLINE_SCHEMA_DIR; exactly one is needed"; return 1; }
 
-  type=$(git -C "$REMOTE_PATH" cat-file -t "$SHA:$path") || { log "PREFLIGHT: the Prisma schema $path is not in the commit"; return 1; }
+  type=$(git -C "$REPO_DIR" cat-file -t "$SHA:$path") || { log "PREFLIGHT: the Prisma schema $path is not in the commit"; return 1; }
   if [ "$type" = tree ]; then
-    mapfile -t files < <(git -C "$REMOTE_PATH" ls-tree -r --name-only "$SHA" "$path/" | grep '\.prisma$')
+    mapfile -t files < <(git -C "$REPO_DIR" ls-tree -r --name-only "$SHA" "$path/" | grep '\.prisma$')
   else
     files=("$path")
   fi
   [ "${#files[@]}" -gt 0 ] || { log "PREFLIGHT: no .prisma file under $path"; return 1; }
-  for candidate in "${files[@]}"; do git -C "$REMOTE_PATH" show "$SHA:$candidate"; done |
+  for candidate in "${files[@]}"; do git -C "$REPO_DIR" show "$SHA:$candidate"; done |
     node -e "$PRISMA_DATASOURCE_CHECK" || { log "PREFLIGHT: the Prisma schema in $path cannot be backed up reliably (see above)"; return 1; }
-  OFFLINE_SCHEMA_PATH="$REMOTE_PATH/$path" # what migrate status and migrate deploy are told to load
+  OFFLINE_SCHEMA_REL=$path # what migrate status and migrate deploy are told to load
   log "ok: the Prisma schema ($path) uses env(\"DATABASE_URL\") and no directUrl"
 }
 
@@ -260,7 +263,7 @@ offline_preflight() {
 
   load_database_url || { log "PREFLIGHT: DATABASE_URL could not be used (see above)"; return 1; }
   check_prisma_schema || return 1
-  log "ok: DATABASE_URL read from $OFFLINE_SCHEMA_DIR/.env ($DB_USER@$DB_HOST:$DB_PORT/$DB_NAME)"
+  log "ok: DATABASE_URL read from the shared $OFFLINE_SCHEMA_DIR/.env ($DB_USER@$DB_HOST:$DB_PORT/$DB_NAME)"
 
   server_version_num=$(sql 'show server_version_num') ||
     { log "PREFLIGHT: the database at $DB_HOST:$DB_PORT does not answer with this DATABASE_URL"; return 1; }
@@ -345,12 +348,13 @@ dump_database() {
 
 # What a recovery (job.sh --recover) needs, kept in the run directory. No password.
 save_recovery_state() {
-  local prev=$1 dump=$2 dir="$RUN_DIR/recovery"
+  local prev=$1 prev_release=$2 dump=$3 dir="$RUN_DIR/recovery"
   (
     umask 077
     mkdir -p "$dir" &&
       printf '%s\n' "$dump" >"$dir/dump" &&
       printf '%s\n' "$prev" >"$dir/prev" &&
+      printf '%s\n' "$prev_release" >"$dir/prev-release" &&
       printf '%s\n' "$DB_FINGERPRINT" >"$dir/fingerprint" &&
       printf '%s\n' "$DB_ROW_COUNTS" >"$dir/row-counts" &&
       printf '%s\n' "$DB_SEQUENCES" >"$dir/sequences" &&
@@ -365,11 +369,13 @@ close_recovery() {
     log "WARNING: could not delete $DEPLOY_HOME/state/$NAME.recovery. Delete it by hand, and do NOT run --recover for run $RUN_ID: it would restore an old backup over live data."
 }
 
-# Sets REC_DUMP REC_PREV REC_DATABASE (host, port, name, user) and the recorded database state from a run's recovery state.
+# Sets REC_DUMP REC_PREV REC_PREV_RELEASE REC_DATABASE (host, port, name, user) and the recorded
+# database state from a run's recovery state.
 load_recovery_state() {
   local dir="$RUN_DIR/recovery"
   [ -f "$dir/dump" ] || return 1
-  REC_DUMP=$(<"$dir/dump") && REC_PREV=$(<"$dir/prev") && DB_FINGERPRINT=$(<"$dir/fingerprint") &&
+  REC_DUMP=$(<"$dir/dump") && REC_PREV=$(<"$dir/prev") && REC_PREV_RELEASE=$(<"$dir/prev-release") &&
+    DB_FINGERPRINT=$(<"$dir/fingerprint") &&
     DB_ROW_COUNTS=$(<"$dir/row-counts") && DB_SEQUENCES=$(<"$dir/sequences") &&
     mapfile -t REC_DATABASE <"$dir/database"
 }
@@ -429,22 +435,12 @@ verify_restore() {
   log "verified: the schema fingerprint, the row counts of every table and every sequence position equal the dump's"
 }
 
-stop_processes() {
-  local i status
-  for i in "${!PROC_NAMES[@]}"; do
-    section "pm2 stop ${PROC_NAMES[$i]}"
-    (cd "$REMOTE_PATH/${PROC_DIRS[$i]}" && pm2 stop "${PROC_NAMES[$i]}") || return 1
-    status=$(pm2_status "${PROC_NAMES[$i]}")
-    [ "$status" = stopped ] || { log "${PROC_NAMES[$i]} is $status after pm2 stop, expected stopped"; return 1; }
-  done
-}
-
 # Prisma exits 0 only when the database is up to date. Its other cases (a
 # migration pending, a failed one recorded, the database unreachable) all exit
 # 1; the preflight has already ruled out the last two, which leaves pending.
 migrations_pending() {
-  section "prisma migrate status (in $OFFLINE_SCHEMA_DIR)"
-  prisma_tool migrate status --schema "$OFFLINE_SCHEMA_PATH"
+  section "prisma migrate status (in $OFFLINE_SCHEMA_DIR of the new release)"
+  prisma_tool migrate status
   [ $? -ne 0 ]
 }
 
@@ -464,7 +460,7 @@ report_recovery() {
 
 # A failure after the dump: stop everything, restore, verify, then the usual code rollback.
 offline_restore_and_rollback() {
-  local prev=$1 dump=$2 rc
+  local prev=$1 prev_release=$2 dump=$3 rc
   section "RESTORE the database from $dump"
   if stop_processes && restore_database "$dump" && verify_restore; then
     log "RESTORED: the database is back to what it was before the migrations."
@@ -474,7 +470,7 @@ offline_restore_and_rollback() {
     record_history restore-failed
     return "$EXIT_ROLLBACK_FAILED"
   fi
-  rollback "$prev"
+  rollback "$prev" "$prev_release"
   rc=$?
   case $rc in
     "$EXIT_ROLLED_BACK") close_recovery ;;
@@ -484,22 +480,14 @@ offline_restore_and_rollback() {
   return "$rc"
 }
 
-offline_deployed() {
-  local prev=$1
-  log "DEPLOYED: $NAME is on ${SHA:0:12} and healthy (was ${prev:0:12})."
-  close_recovery
-  record_history deployed
-  return "$EXIT_OK"
-}
-
-# The pause: stop, back up, migrate, start, health check.
+# The pause: stop, back up, migrate, switch, start, health check.
 offline_window() {
-  local prev=$1 dump="$DEPLOY_HOME/backups/$NAME/$RUN_ID.dump"
+  local prev=$1 prev_release=$2 dump="$DEPLOY_HOME/backups/$NAME/$RUN_ID.dump"
 
   section "migrations are pending: pausing $NAME"
   if ! stop_processes; then
     log "FAILED: could not stop every process. The database was not touched."
-    rollback "$prev"
+    rollback "$prev" "$prev_release"
     return
   fi
 
@@ -507,76 +495,67 @@ offline_window() {
   if ! dump_database "$dump"; then
     log "FAILED: the backup failed. The database was not touched."
     rm -f "$dump"
-    rollback "$prev"
+    rollback "$prev" "$prev_release"
     return
   fi
-  if ! save_recovery_state "$prev" "$dump"; then
+  if ! save_recovery_state "$prev" "$prev_release" "$dump"; then
     log "FAILED: the recovery state could not be saved. The database was not touched."
-    rollback "$prev"
+    rollback "$prev" "$prev_release"
     return
   fi
   prune_dumps "$(basename "$dump")"
 
   # From here the database changes, so every failure restores the backup.
-  section "prisma migrate deploy (in $OFFLINE_SCHEMA_DIR)"
-  if prisma_tool migrate deploy --schema "$OFFLINE_SCHEMA_PATH" && restart_processes; then
+  section "prisma migrate deploy (in $OFFLINE_SCHEMA_DIR of the new release)"
+  if prisma_tool migrate deploy && { section "switch to the new release"; switch_to "$NEW_RELEASE"; } && restart_processes; then
     section "health check"
     if check_health; then
-      offline_deployed "$prev"
+      close_recovery
+      release_succeeded "$prev" "$prev_release"
       return
     fi
     log "FAILED: the health check did not pass."
   else
-    log "FAILED: the migrations or the start of the new version failed (see above)."
+    log "FAILED: the migrations, the switch or the start of the new version failed (see above)."
   fi
-  offline_restore_and_rollback "$prev" "$dump"
+  offline_restore_and_rollback "$prev" "$prev_release" "$dump"
 }
 
 offline_release() {
-  local prev=$1
+  local prev=$1 prev_release=$2
 
   offline_preflight || { refuse "offline migrations cannot be run safely here (see the preflight above)"; return; }
 
-  section "checkout ${SHA:0:12} and build (no migrations yet; the old version keeps serving)"
-  if ! { git -C "$REMOTE_PATH" reset --hard "$SHA" && install_and_build no-migrate; }; then
-    log "FAILED: a release step failed (see above). The database was not touched and $NAME was not stopped."
-    rollback "$prev"
-    return
-  fi
+  # At most two releases at a time: the live one and the new one.
+  prune_releases "$prev_release"
+  # No migrations yet; the database is not touched and the app is not stopped.
+  create_release no-migrate || { build_failed "$prev"; return; }
 
   if migrations_pending; then
-    offline_window "$prev"
+    offline_window "$prev" "$prev_release"
     return
   fi
 
-  log "no migration is pending: restarting without a pause or a backup"
-  if restart_processes; then
-    section "health check"
-    if check_health; then
-      offline_deployed "$prev"
-      return
-    fi
-    log "FAILED: the health check did not pass."
-  else
-    log "FAILED: the restart failed (see above)."
-  fi
-  rollback "$prev"
+  log "no migration is pending: switching without a pause or a backup"
+  switch_and_check "$prev" "$prev_release"
 }
 
 # job.sh --recover: finishes a release whose restore failed. The same sequence
 # as a failure in the pause, from the state saved when the dump was taken.
 job_recover() {
-  local head open
+  local head open live
   section "RECOVER run $RUN_ID: restore the backup, then put the previous code back"
   # Everything is checked before a process is stopped; any problem leaves the app as it is.
   open=$(cat "$DEPLOY_HOME/state/$NAME.recovery" 2>/dev/null)
   [ "$open" = "$RUN_ID" ] || { refuse "run $RUN_ID has no open recovery (open: ${open:-none}); it succeeded, was recovered already, or a newer release superseded it"; return; }
   load_recovery_state || { refuse "the recovery state of run $RUN_ID is missing or incomplete"; return; }
-  [[ $DB_FINGERPRINT =~ ^[0-9a-f]{64}$ ]] && git -C "$REMOTE_PATH" cat-file -e "$REC_PREV^{commit}" 2>/dev/null &&
+  [[ $DB_FINGERPRINT =~ ^[0-9a-f]{64}$ ]] && [[ $REC_PREV =~ ^[0-9a-f]{40}$ ]] &&
     [ "${#REC_DATABASE[@]}" -eq 4 ] || { refuse "the recovery state of run $RUN_ID is not well formed"; return; }
-  head=$(git -C "$REMOTE_PATH" rev-parse HEAD) || { refuse "$REMOTE_PATH is not a git checkout"; return; }
-  if [ "$head" != "$SHA" ] && [ "$head" != "$REC_PREV" ]; then
-    refuse "production is at ${head:0:12}, not on run $RUN_ID's ${SHA:0:12} or ${REC_PREV:0:12}; a later deploy happened, so this backup is out of date"
+  head=$(git -C "$REC_PREV_RELEASE" rev-parse HEAD 2>/dev/null) && [ "$head" = "$REC_PREV" ] ||
+    { refuse "the previous release $REC_PREV_RELEASE is missing or not on ${REC_PREV:0:12}"; return; }
+  live=$(current_release) || { refuse "$REMOTE_PATH is not a link to a release"; return; }
+  if [ "$live" != "$NEW_RELEASE" ] && [ "$live" != "$REC_PREV_RELEASE" ]; then
+    refuse "$REMOTE_PATH points at $live, not at run $RUN_ID's release or the one before it; a later deploy happened, so this backup is out of date"
     return
   fi
   [ -f "$REC_DUMP" ] || { refuse "the backup $REC_DUMP does not exist"; return; }
@@ -587,7 +566,7 @@ job_recover() {
     refuse "DATABASE_URL now names $DB_USER@$DB_HOST:$DB_PORT/$DB_NAME, not the database that was backed up (${REC_DATABASE[3]}@${REC_DATABASE[0]}:${REC_DATABASE[1]}/${REC_DATABASE[2]})"
     return
   fi
-  offline_restore_and_rollback "$REC_PREV" "$REC_DUMP"
+  offline_restore_and_rollback "$REC_PREV" "$REC_PREV_RELEASE" "$REC_DUMP"
 }
 
 # Entry point of an offline app's job: the normal one, plus --recover.

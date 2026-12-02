@@ -3,7 +3,10 @@
 
 def check(cond; message): if cond then empty else message end;
 def relative_path: type == "string" and length > 0 and (startswith("/") | not) and (split("/") | any(. == "..") | not);
-def absolute_path: type == "string" and startswith("/") and (split("/") | any(. == "..") | not);
+def absolute_path: type == "string" and startswith("/") and length > 1 and (endswith("/") | not) and (split("/") | any(. == "..") | not);
+# A path inside the repository spelled one way only: no empty, "." or ".." segment.
+def plain_relative_path: type == "string" and length > 0 and (split("/") | all(. != "" and . != "." and . != ".."));
+def normalized: split("/") | map(select(. != "" and . != ".")) | join("/");
 def nonempty_string: type == "string" and length > 0;
 def unknown_keys($allowed): keys - $allowed | .[] | "unknown key \"\(.)\"";
 
@@ -12,7 +15,7 @@ def common_keys: ["name", "type", "host", "remote_path", "health_url", "audit_fa
 def check_common:
   check(.name | type == "string" and test("^[a-z0-9][a-z0-9-]*$"); "name: required; lowercase letters, digits and dashes"),
   check(.host | nonempty_string; "host: required; the ssh host to deploy to, e.g. \"sontiac\""),
-  check(.remote_path | absolute_path; "remote_path: required; an absolute path on the host"),
+  check(.remote_path | absolute_path; "remote_path: required; an absolute path on the host, without a trailing slash"),
   check(.health_url | type == "string" and test("^https?://"); "health_url: required; an http(s) URL"),
   check(.audit_fail_on | IN("never", "low", "moderate", "high", "critical");
     "audit_fail_on: required; one of never, low, moderate, high, critical");
@@ -37,17 +40,37 @@ def check_process($i):
 
 # One offline process makes the whole app a paused release: all its processes stop and start
 # together around one database backup, so every prisma process must agree on one database.
+# The backup is built from that directory's .env, which must be the shared one every release uses.
 def check_offline_processes:
   [.processes[] | objects] as $procs
+  | (.shared // []) as $shared
   | if $procs | any(.migrations == "offline") then
       check($procs | all((has("prisma_schema_dir") | not) or .migrations == "offline");
         "processes: when one process has migrations \"offline\", every process with a prisma_schema_dir must too"),
       check([$procs[] | select(has("prisma_schema_dir")) | .prisma_schema_dir] | unique | length <= 1;
-        "processes: offline migrations support one prisma_schema_dir (one database); these processes name several")
+        "processes: offline migrations support one prisma_schema_dir (one database); these processes name several"),
+      ([$procs[] | select(.migrations == "offline") | .prisma_schema_dir | strings | select(relative_path)
+        | (normalized | if . == "" then ".env" else . + "/.env" end)] | unique | .[]
+        | . as $env
+        | check($shared | type != "array" or any(.[]; . == $env);
+            "shared: must list \"\($env)\": offline migrations back up the database that .env names"))
     else empty end;
 
+# Files and directories that live outside the releases (settings, data the app writes) and are
+# linked into each one. Paths relative to the repository root; the commit must not track them.
+def check_shared:
+  if (.shared | type) != "array" then "shared: required; the untracked files and directories every release links to, e.g. [\".env\"] ([] for none)"
+  else
+    (.shared | to_entries[] | .key as $i | .value
+      | check(plain_relative_path; "shared[\($i)]: a path relative to the repo root, without \".\", \"..\" or empty segments")),
+    check(.shared | length == (unique | length); "shared: the same path is listed twice"),
+    check([.shared[] | strings] as $s | all($s[]; . as $a | all($s[]; . == $a or (startswith($a + "/") | not)));
+      "shared: a path inside another shared path; list the outer one only")
+  end;
+
 def check_node_app:
-  unknown_keys(common_keys + ["processes"]),
+  unknown_keys(common_keys + ["processes", "shared"]),
+  check_shared,
   check(.processes | type == "array" and length > 0; "processes: required; a non-empty array"),
   (if .processes | type == "array" then
      (.processes | to_entries[] | .key as $i | .value | check_process($i)),
