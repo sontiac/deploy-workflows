@@ -27,6 +27,16 @@
 #   - the setup: an abandoned release removed before the space check, the live
 #     commit kept, data/ moved (same inode) with every write, the confirmed
 #     paths left in pre-release-checkout; a second setup does nothing
+#   - the candidate's build reads a copy of .env and nothing of data/: what a
+#     build writes there is never live, and a build that replaces a shared link
+#     is refused at the switch before the candidate starts
+#   - an undo checks the whole state before its first change (old checkout
+#     gone: nothing changes); after an interruption it neither fetches origin
+#     nor reads today's deploy.json (both broken in the test)
+#   - --setup-releases on a set-up app checks on the host: healthy (0), down
+#     (30), an open offline recovery (10)
+#   - renames never copy across file systems; a mount inside a shared path or
+#     shared/ is refused (with mountinfo's escapes decoded)
 #   - run directories older than 30 days are deleted, except one an open
 #     offline recovery of any app names
 #   - a good deploy: the old version answers, unchanged and without an error,
@@ -73,6 +83,10 @@
 #     nothing is half restored; recovering with the dump still damaged ends in
 #     30 with nothing changed; with the good dump back it ends in 20 and the
 #     database is exact
+#   - once a restore is verified it is recorded before anything starts, and
+#     --recover then only puts the code back: a write made after the restore
+#     survives; a job killed in the pause leaves an open recovery (deploys and
+#     --setup-releases refuse) that --recover finishes without a restore
 #   - recovery is only possible for an unfinished release: refused after a release
 #     that succeeded and after a recovery that succeeded (a later write survives),
 #     refused for another database in .env, a missing or unreadable dump (the app
@@ -294,6 +308,13 @@ if (fs.existsSync("fail-build")) { console.error("build fails on purpose"); proc
 // an ignored directory the build makes, which production also fills with data of its own
 fs.mkdirSync("uploads", { recursive: true });
 fs.writeFileSync("uploads/placeholder", "");
+// test double: a build that tries to change the shared state, when the .env it reads asks for it
+const env = fs.existsSync(".env") ? fs.readFileSync(".env", "utf8") : "";
+if (env.includes("HOSTILE_BUILD")) {
+  try { fs.appendFileSync(".env", "WRITTEN_BY_BUILD=1\n"); } catch {}
+  try { fs.appendFileSync("data/notes.txt", "written by the build\n"); } catch {}
+  if (env.includes("HOSTILE_BUILD_REPLACES")) { fs.writeFileSync(".env.tmp", env); fs.renameSync(".env.tmp", ".env"); }
+}
 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 3000);
 fs.writeFileSync("built.txt", fs.readFileSync("status.txt", "utf8").trim());
 EOF
@@ -474,17 +495,38 @@ EOF
   expect_equal "...link, data and marker as they were" \
     "$(on_box 'test -L /srv/app && test -d /srv/app-deploy/shared/data && test -d /srv/app-deploy/setup-switching && test -d /srv/app-deploy/pre-release-checkout && echo unchanged')" unchanged
   on_box 'rm /tmp/fake-pm2/fail-stop'
-  # The undo uses what the interrupted run recorded, not today's deploy.json: here data/ is no longer
-  # shared and uploads/ is. Undone with today's, data/ would stay in shared/ and uploads/ would be emptied.
-  jq '.shared = [".env", "uploads"]' deploy.json >deploy.tmp && mv deploy.tmp deploy.json && commit_and_push "B2: other shared paths"
-  expect_deploy "undo after deploy.json changed: uses what the interrupted run recorded" 20 --setup-releases
-  expect_log "...says so" "using the configuration run"
+  # The whole state is checked before the first change: with the checkout gone, the link stays.
+  on_box 'mv /srv/app-deploy/pre-release-checkout /root/checkout.away'
+  expect_deploy "undo with the old checkout gone: changes nothing" 30 --setup-releases
+  expect_log "...says so" "the checkout /srv/app-deploy/pre-release-checkout is missing"
+  expect_equal "...the link and the data stay" "$(on_box 'test -L /srv/app && test -d /srv/app-deploy/shared/data && echo unchanged')" unchanged
+  on_box 'mv /root/checkout.away /srv/app-deploy/pre-release-checkout'
+  # The undo uses what the interrupted run recorded, never today's origin or deploy.json: here origin
+  # cannot be reached, and deploy.json on origin/main is invalid, no longer shares data/ but shares
+  # uploads/. Undone with today's, data/ would stay in shared/ and uploads/ would be emptied.
+  jq '.shared = [".env", "uploads"] | .bogus = true' deploy.json >deploy.tmp && mv deploy.tmp deploy.json && commit_and_push "B2: invalid, other shared paths"
+  on_box 'mv /srv/origin/app.git /srv/origin/app.git.away'
+  expect_deploy "undo with origin unreachable and deploy.json invalid: uses what the interrupted run recorded" 20 --setup-releases
+  expect_log "...without fetching or reading today's deploy.json" "it does not fetch origin or read today's deploy.json"
+  expect_log "...says so on the host" "using the configuration run"
+  on_box 'mv /srv/origin/app.git.away /srv/origin/app.git'
   expect_equal "...data/ is back in the checkout with every write" \
     "$(on_box 'grep -c -e "written before the setup" -e "written to shared/ after the switch" /srv/app/data/notes.txt')" 2
   expect_equal "...uploads/ untouched" "$(on_box 'cat /srv/app/uploads/customer.jpg')" customer-photo
   expect_equal "...shared/ holds nothing" "$(on_box 'ls -A /srv/app-deploy/shared | wc -l' | tr -d ' ')" 0
   git revert --no-edit HEAD >/dev/null && git push -q origin main
   B=$(git rev-parse HEAD) # the same tree as B
+
+  # The candidate's build never sees the live state: it reads a copy of .env and nothing of data/. A build
+  # that replaces its shared link is caught at the switch, before the candidate ever starts.
+  on_box 'echo HOSTILE_BUILD_REPLACES=1 >>/srv/app/.env'
+  reset_pm2_calls
+  expect_deploy "setup whose build replaces a shared link: undone, the candidate never started" 20 --setup-releases "${LB[@]}"
+  expect_log "...says so" "the build replaced /srv/app-deploy/releases/"
+  expect_equal "...one start, the checkout's (the undo)" "$(pm2_call_count restart)" 1
+  expect_equal "...the live .env and data untouched by the build" \
+    "$(on_box 'grep -c WRITTEN_BY_BUILD /srv/app/.env; grep -c "written by the build" /srv/app/data/notes.txt' | paste -sd' ' -)" "0 0"
+  on_box 'sed -i "/HOSTILE_BUILD/d" /srv/app/.env && echo HOSTILE_BUILD=1 >>/srv/app/.env'
 
   # ----- the setup, start to end. A release an earlier setup left half built is removed before the space check.
   on_box 'mkdir -p /srv/app-deploy/releases/abandoned-build && echo partial >/srv/app-deploy/releases/abandoned-build/file'
@@ -509,10 +551,37 @@ EOF
   expect_log "setup: says how to delete the old checkout" "rm -rf /srv/app-deploy/pre-release-checkout"
   expect_equal "setup: one stop, one start" "$(pm2_call_count stop)/$(pm2_call_count restart)" "1/1"
   expect_equal "setup: pm2 still records the path of the link" "$(on_box 'cat /tmp/fake-pm2/e2e-web.cwd')" /srv/app
+  expect_equal "setup: what the build wrote to its copies is not in shared/; the copies are gone" \
+    "$(on_box 'grep -c WRITTEN_BY_BUILD /srv/app-deploy/shared/.env; grep -c "written by the build" /srv/app-deploy/shared/data/notes.txt; test -e /srv/app-deploy/build-shared && echo copies' | paste -sd' ' -)" "0 0"
+  on_box 'sed -i "/HOSTILE_BUILD/d" /srv/app-deploy/shared/.env'
+  expect_deploy "setup a second time: checks, changes nothing" 0 --setup-releases
+  expect_log "setup a second time: says so" "set up already"
+  expect_log "...checked on the host, under the lock" "ALREADY SET UP and healthy"
+  on_box 'pm2 stop e2e-web'
+  expect_deploy "setup on a set-up app that is down: says so" 30 --setup-releases
+  expect_log "...says so" "SET UP, BUT NOT HEALTHY"
+  on_box 'cd /srv/app && pm2 restart e2e-web'
   local starts_after_setup
   starts_after_setup=$(starts)
-  expect_deploy "setup a second time: nothing to do" 0 --setup-releases
-  expect_log "setup a second time: says so" "set up already"
+
+  # ----- the setup's renames, on the host: never a copy across file systems; no mount inside a moved tree
+  docker cp "$ROOT/lib" "$CONTAINER:/tmp/deploy-lib" >/dev/null
+  lib_box() { # runs $1 with the remote job's functions loaded, for an app at /srv/libtest/app sharing data/
+    on_box "DEPLOY_HOME=/tmp/lib-home RUN_ID=t RUN_DIR=/tmp/lib-home/runs/t NAME=t SHA=0 EXPECTED_PREV=0 HEALTH_URL=x
+      REMOTE_PATH=/srv/libtest/app DEPLOYED_BY=t MODE=deploy LEAVE_BEHIND=() SHARED_PATHS=(data) PROC_NAMES=() PROC_PORTS=()
+      PROC_DIRS=() PROC_BUILDS=() PROC_PRISMA=() OFFLINE_SCHEMA_DIR=
+      source /tmp/deploy-lib/remote/common.sh; source /tmp/deploy-lib/remote/node-app.sh; $1"
+  }
+  on_box 'mkdir -p /srv/libtest/app/data /srv/libtest/app-deploy/shared && echo keep >/root/rename-source'
+  expect_equal "rename: refuses across file systems (/dev/shm) instead of copying" \
+    "$({ lib_box 'rename_path /root/rename-source /dev/shm/rename-target >/dev/null 2>&1 && echo renamed || echo refused'; on_box 'cat /root/rename-source; test -e /dev/shm/rename-target && echo copied'; } | paste -sd' ' -)" "refused keep"
+  expect_equal "rename check: passes for one file system without mounts inside" "$(lib_box 'check_renames >/dev/null && echo ok')" ok
+  on_box 'cp /proc/self/mountinfo /tmp/mounts-data && echo "999 1 0:99 / /srv/libtest/app/data rw - tmpfs tmpfs rw" >>/tmp/mounts-data &&
+    cp /proc/self/mountinfo /tmp/mounts-shared && echo "999 1 0:99 / /srv/libtest/app-deploy/shared/my\\040disk rw - tmpfs tmpfs rw" >>/tmp/mounts-shared'
+  expect_equal "rename check: refuses a mount inside a shared path" \
+    "$(lib_box 'MOUNTINFO=/tmp/mounts-data; check_renames | grep -c "/srv/libtest/app/data is a mount point inside /srv/libtest/app"')" 1
+  expect_equal "rename check: refuses a mount inside shared/ (an escaped name decoded)" \
+    "$(lib_box 'MOUNTINFO=/tmp/mounts-shared; check_renames | grep -c "shared/my disk is a mount point inside /srv/libtest/app-deploy/shared"')" 1
 
   # ----- a good deploy: the old version answers, untouched, until the one restart
   expect_deploy "dry run" 0 --dry-run
@@ -1093,21 +1162,21 @@ EOF
   expect_log "an open recovery blocks the next release: names the way out" "delete /root/.deploy/state/e2e-offline.recovery"
   expect_equal "an open recovery blocks the next release: nothing stopped or restarted" "$(pm2_call_count stop)$(pm2_call_count restart)" "00"
   expect_equal "an open recovery blocks the next release: database unchanged" "$(snapshot)" "$before"
-  on_box "sed -i 's/@127.0.0.1/@localhost/' $ENV_FILE"
-  recover_run "$run_id"
-  expect_equal "recover with another database in .env: refused (exit 10)" "$rc" 10
-  expect_log "recover with another database in .env: says why" "not the database that was backed up"
-  on_box "cp /root/env.good $ENV_FILE"
-  on_box "mv ~/.deploy/backups/e2e-offline/$run_id.dump /root/dump.away"
-  recover_run "$run_id"
-  expect_equal "recover with the dump missing: refused (exit 10)" "$rc" 10
-  expect_log "recover with the dump missing: says why" "does not exist"
-  on_box "mv /root/dump.away ~/.deploy/backups/e2e-offline/$run_id.dump"
-  expect_equal "recover refusals: the app was left as it was (running the previous release)" "$(on_box 'pm2 jlist' | grep -c '"status":"online"')" 1
+  expect_equal "rollback fails: the restore is recorded as done" "$(on_box "test -e ~/.deploy/runs/$run_id/recovery/database-settled && echo settled")" settled
+  expect_deploy "an open recovery blocks --setup-releases on a set-up app: refused (exit 10)" 10 --setup-releases
+  expect_log "...and names the recover command" "$run_id/job.sh --recover"
+  # The previous version was restarted on the restored database and accepted a write: --recover must not restore again.
+  offsql <<<"insert into \"Note\" (title) values ('written after the restore')"
   on_box "echo 200 >\"\$(cat ~/.deploy/runs/$run_id/recovery/prev-release)/built.txt\""
+  reset_pm2_calls
   recover_run "$run_id"
   expect_equal "recover after the cause is fixed: exit 20" "$rc" 20
-  expect_equal "recover: database exact" "$(snapshot)" "$before"
+  expect_log "recover: no second restore" "the database needs no restore"
+  expect_no_log "recover: ...none ran" "RESTORE the database"
+  expect_equal "recover: the write after the restore is kept" "$(offsql <<<"select count(*) from \"Note\" where title = 'written after the restore'")" 1
+  offsql <<<"delete from \"Note\" where title = 'written after the restore'"
+  expect_equal "recover: database exact (but for the sequence the kept write advanced)" \
+    "$(snapshot | grep -v '^sequence Note_id_seq')" "$(grep -v '^sequence Note_id_seq' <<<"$before")"
   expect_equal "recover: previous code healthy" "$(http_code http://127.0.0.1:4125/)" 200
   expect_equal "recover: the recovery is closed" "$(on_box 'ls ~/.deploy/state/e2e-offline.recovery 2>/dev/null | wc -l' | tr -d ' ')" 0
   offsql <<<"insert into \"Note\" (title) values ('written after the recovery')"
@@ -1150,6 +1219,17 @@ EOF
   expect_equal "recover with the dump still damaged: still stopped, code untouched" \
     "$(on_box 'pm2 jlist' | grep -c '"status":"stopped"')/$(live_off)" "1/$O9"
   on_box "install -m 600 ~/good-dumps/$dump_name ~/.deploy/backups/e2e-offline/$dump_name"
+  on_box "sed -i 's/@127.0.0.1/@localhost/' $ENV_FILE"
+  recover_run "$run_id"
+  expect_equal "recover with another database in .env: refused (exit 10)" "$rc" 10
+  expect_log "recover with another database in .env: says why" "not the database that was backed up"
+  on_box "cp /root/env.good $ENV_FILE"
+  on_box "mv ~/.deploy/backups/e2e-offline/$dump_name /root/dump.away"
+  recover_run "$run_id"
+  expect_equal "recover with the dump missing: refused (exit 10)" "$rc" 10
+  expect_log "recover with the dump missing: says why" "does not exist"
+  on_box "mv /root/dump.away ~/.deploy/backups/e2e-offline/$dump_name"
+  expect_equal "recover refusals: the app was left as it was (stopped)" "$(on_box 'pm2 jlist' | grep -c '"status":"stopped"')" 1
   recover_run "$run_id"
   expect_equal "recover with the good dump back: exit 20" "$rc" 20
   expect_log "recover: the restore was verified" "verified: the schema fingerprint, the row counts of every table and every sequence position"
@@ -1236,6 +1316,28 @@ SQL
   git rm -rq prisma/migrations/20260111000000_online
   jq '.processes[0].migrations = "offline"' deploy.json >deploy.tmp && mv deploy.tmp deploy.json
   commit_and_push "O14: offline again"
+
+  # ----- the job dies in the pause, at its first stop: the recovery is open already, nothing is lost
+  mkdir prisma/migrations/20260112000000_killed
+  echo 'ALTER TABLE "Audit" ADD COLUMN "killed" TEXT;' >prisma/migrations/20260112000000_killed/migration.sql
+  commit_and_push "O15: a migration; the job dies in the pause"
+  before=$(snapshot)
+  on_box 'echo "stop 1" >/tmp/fake-pm2/kill-on'
+  expect_deploy "offline, killed at the first stop of the pause" 99
+  run_id=$(on_box 'basename "$(ls -d ~/.deploy/runs/*/ | tail -n 1)"')
+  expect_equal "killed pause: the recovery was opened before the stop, the database marked as untouched" \
+    "$(on_box "cat ~/.deploy/state/e2e-offline.recovery; test -e ~/.deploy/runs/$run_id/recovery/database-settled && echo settled" | paste -sd' ' -)" "$run_id settled"
+  expect_deploy "killed pause: the next release refuses" 10
+  expect_deploy "killed pause: --setup-releases refuses too, instead of reporting success" 10 --setup-releases
+  expect_log "...and names the recover command" "$run_id/job.sh --recover"
+  recover_run "$run_id"
+  expect_equal "killed pause: recover puts the code back without a restore (exit 20)" "$rc" 20
+  expect_log "...says no restore is needed" "the database needs no restore"
+  expect_equal "killed pause: database untouched" "$(snapshot)" "$before"
+  expect_equal "killed pause: the app answers" "$(http_code http://127.0.0.1:4125/)" 200
+  expect_deploy "after the recovery, --setup-releases on the set-up app checks it healthy" 0 --setup-releases
+  git rm -rq prisma/migrations/20260112000000_killed
+  commit_and_push "O16: no killed migration"
 
   # ----- configuration
   cd "$WORK/offapp"

@@ -69,25 +69,37 @@ check_health() {
 
 # Deletes the run directories (any app's) older than RUN_RETENTION_DAYS, except a run an open offline
 # recovery names: its job.sh is the recover command and its recovery/ the state that command needs.
-# Runs before the app's lock is taken, so it never trusts what it cannot read: when a recovery
-# marker or the list of runs cannot be read, it deletes nothing this time.
+# Runs before the app's lock is taken, so it never trusts what it cannot read: when state/ cannot be
+# listed or a recovery marker cannot be read, it deletes nothing this time.
 prune_runs() {
-  local marker run dir tmp
+  local state="$DEPLOY_HOME/state" markers runs marker run dir
   local -A keep=()
-  for marker in "$DEPLOY_HOME/state"/*.recovery; do
-    [ -e "$marker" ] || continue
-    run=$(<"$marker") && [ -n "$run" ] || { log "WARNING: could not read $marker; no old run directory is deleted this time"; return 0; }
+  if [ ! -d "$state" ] || [ ! -r "$state" ] || [ ! -x "$state" ]; then
+    log "WARNING: cannot list $state; no old run directory is deleted this time"
+    return 0
+  fi
+  markers=$(mktemp) && runs=$(mktemp) || { log "WARNING: no temporary file; no old run directory is deleted this time"; return 0; }
+  if ! find "$state" -mindepth 1 -maxdepth 1 -name '*.recovery' -print0 >"$markers"; then
+    log "WARNING: could not list $state; no old run directory is deleted this time"
+    rm -f "$markers" "$runs"
+    return 0
+  fi
+  while IFS= read -r -d '' marker; do
+    if ! run=$(<"$marker") || [ -z "$run" ]; then
+      log "WARNING: could not read $marker; no old run directory is deleted this time"
+      rm -f "$markers" "$runs"
+      return 0
+    fi
     keep[$run]=1
-  done
-  tmp=$(mktemp) || return 0
+  done <"$markers"
   if [ -d "$DEPLOY_HOME/runs" ] &&
-    find "$DEPLOY_HOME/runs" -mindepth 1 -maxdepth 1 -type d -mtime "+$RUN_RETENTION_DAYS" -print0 >"$tmp"; then
+    find "$DEPLOY_HOME/runs" -mindepth 1 -maxdepth 1 -type d -mtime "+$RUN_RETENTION_DAYS" -print0 >"$runs"; then
     while IFS= read -r -d '' dir; do
       [ -z "${keep[${dir##*/}]:-}" ] || continue
       rm -rf -- "$dir" || log "WARNING: could not delete the old run directory $dir"
-    done <"$tmp"
+    done <"$runs"
   fi
-  rm -f "$tmp"
+  rm -f "$markers" "$runs"
 }
 
 # Entry point. Without arguments: take this app's lock and re-run the job

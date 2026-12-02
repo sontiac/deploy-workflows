@@ -6,7 +6,8 @@
 # Covers: online migrations run once per distinct prisma_schema_dir, also when one directory name
 # ends another's after a space; the inventory of the checkout fails (and is not empty) when git
 # status fails; old run directories are kept while an open recovery names them, and none is
-# deleted when a recovery marker cannot be read.
+# deleted when a recovery marker cannot be read or state/ cannot be listed; a setup whose marker
+# cannot be retired reports no success and gives no advice to delete the old checkout.
 
 set -uo pipefail
 
@@ -57,6 +58,24 @@ mkdir -p "$DEPLOY_HOME/runs/old-done" && touch -t 202001010000 "$DEPLOY_HOME/run
 : >"$DEPLOY_HOME/state/third-app.recovery" # unreadable as a run id
 prune_runs
 expect_equal "run retention: deletes nothing while a recovery marker cannot be read" "$(ls "$DEPLOY_HOME/runs" | paste -sd' ' -)" "new old-done old-recovering"
+
+# state/ that can be searched but not listed: the glob of markers would match nothing; nothing may go.
+rm -f "$DEPLOY_HOME/state/third-app.recovery"
+chmod 300 "$DEPLOY_HOME/state"
+prune_runs
+chmod 700 "$DEPLOY_HOME/state"
+if [ "$(id -u)" -eq 0 ]; then fail "run retention: this test needs a user other than root (root reads any directory)"; else
+  expect_equal "run retention: deletes nothing while state/ cannot be listed" "$(ls "$DEPLOY_HOME/runs" | paste -sd' ' -)" "new old-done old-recovering"
+fi
+
+# ----- the setup reports success, and advises deleting the old checkout, only once its marker is retired
+remove_setup_marker() { return 1; }
+record_history() { :; }
+out=$(log() { printf '%s\n' "$*"; }; finish_setup)
+rc=$?
+expect_equal "setup end: a marker that cannot be retired is not success" "$rc" "$EXIT_ROLLBACK_FAILED"
+expect_equal "setup end: ...and no advice to delete the old checkout" "$(grep -c "rm -rf $LEGACY_CHECKOUT" <<<"$out")" 0
+expect_equal "setup end: ...says the marker stays" "$(grep -c "SET UP, BUT NOT FINISHED" <<<"$out")" 1
 
 printf '\n'
 if [ "$FAILURES" -eq 0 ]; then echo "unit: all passed"; else echo "unit: $FAILURES failure(s)"; exit 1; fi

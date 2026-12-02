@@ -340,22 +340,50 @@ dump_database() {
   log "backup: $file ($size bytes); schema fingerprint ${DB_FINGERPRINT:0:16}; $(wc -l <<<"$DB_ROW_COUNTS") tables and $(wc -l <<<"$DB_SEQUENCES") sequences recorded"
 }
 
-# What a recovery (job.sh --recover) needs, kept in the run directory. No password.
-save_recovery_state() {
-  local prev=$1 prev_release=$2 dump=$3 dir="$RUN_DIR/recovery"
+# What a recovery (job.sh --recover) needs, kept in the run directory ($RUN_DIR/recovery). No password.
+# Opened before the pause stops anything, so a job killed at any point of the pause leaves a recovery
+# that the preflight refuses on and --recover finishes. Its file database-settled says the database
+# needs no restore: present while nothing was migrated (before the backup is recorded), removed once
+# the backup is recorded and before the migrations run, written again once a restore is verified and
+# before any process starts. Every change is synced before the step it guards.
+open_recovery() {
+  local prev=$1 prev_release=$2 dir="$RUN_DIR/recovery"
   (
     umask 077
     mkdir -p "$dir" &&
-      printf '%s\n' "$dump" >"$dir/dump" &&
       printf '%s\n' "$prev" >"$dir/prev" &&
       printf '%s\n' "$prev_release" >"$dir/prev-release" &&
+      : >"$dir/database-settled" &&
+      sync -- "$dir"/* "$dir" &&
+      printf '%s\n' "$RUN_ID" >"$DEPLOY_HOME/state/$NAME.recovery" && # the preflight refuses while one is open
+      sync -- "$DEPLOY_HOME/state/$NAME.recovery" "$DEPLOY_HOME/state"
+  ) || { log "could not open the recovery in $dir"; return 1; }
+}
+
+# The backup exists: recorded, then (and only then) the database is marked as needing the restore.
+record_backup() {
+  local dump=$1 dir="$RUN_DIR/recovery"
+  (
+    umask 077
+    printf '%s\n' "$dump" >"$dir/dump" &&
       printf '%s\n' "$DB_FINGERPRINT" >"$dir/fingerprint" &&
       printf '%s\n' "$DB_ROW_COUNTS" >"$dir/row-counts" &&
       printf '%s\n' "$DB_SEQUENCES" >"$dir/sequences" &&
       printf '%s\n' "$DB_HOST" "$DB_PORT" "$DB_NAME" "$DB_USER" >"$dir/database" &&
-      printf '%s\n' "$RUN_ID" >"$DEPLOY_HOME/state/$NAME.recovery" # opens this run's recovery; the preflight refuses while one is open
-  ) || { log "could not save the recovery state in $dir"; return 1; }
+      sync -- "$dir"/* "$dir" &&
+      rm -f -- "$dir/database-settled" &&
+      sync -- "$dir"
+  ) || { log "could not record the backup in $dir"; return 1; }
 }
+
+# The restore was verified: from now on --recover must not restore again (writes may follow).
+mark_database_settled() {
+  local dir="$RUN_DIR/recovery"
+  : >"$dir/database-settled" && sync -- "$dir/database-settled" "$dir" ||
+    { log "could not record in $dir that the restore finished"; return 1; }
+}
+
+database_settled() { [ -e "$RUN_DIR/recovery/database-settled" ]; }
 
 # The recovery of the release that ended well is over: there is nothing to recover to.
 close_recovery() {
@@ -363,12 +391,15 @@ close_recovery() {
     log "WARNING: could not delete $DEPLOY_HOME/state/$NAME.recovery. Delete it by hand, and do NOT run --recover for run $RUN_ID: it would restore an old backup over live data."
 }
 
-# Sets REC_DUMP REC_PREV REC_PREV_RELEASE REC_DATABASE (host, port, name, user) and the recorded
-# database state from a run's recovery state.
+# Sets REC_PREV REC_PREV_RELEASE and, unless the database is settled, REC_DUMP REC_DATABASE (host, port,
+# name, user) and the recorded database state, from a run's recovery state.
 load_recovery_state() {
   local dir="$RUN_DIR/recovery"
+  [ -f "$dir/prev" ] && [ -f "$dir/prev-release" ] || return 1
+  REC_PREV=$(<"$dir/prev") && REC_PREV_RELEASE=$(<"$dir/prev-release") || return 1
+  database_settled && return 0
   [ -f "$dir/dump" ] || return 1
-  REC_DUMP=$(<"$dir/dump") && REC_PREV=$(<"$dir/prev") && REC_PREV_RELEASE=$(<"$dir/prev-release") &&
+  REC_DUMP=$(<"$dir/dump") &&
     DB_FINGERPRINT=$(<"$dir/fingerprint") &&
     DB_ROW_COUNTS=$(<"$dir/row-counts") && DB_SEQUENCES=$(<"$dir/sequences") &&
     mapfile -t REC_DATABASE <"$dir/database"
@@ -452,36 +483,47 @@ report_recovery() {
   log "    bash $RUN_DIR/job.sh --recover"
 }
 
-# A failure after the dump: stop everything, restore, verify, then the usual code rollback.
+# A failure in the pause: stop everything, restore and verify unless the database is settled, record
+# that it is, then the usual code rollback. A restore is never repeated once processes may have written.
 offline_restore_and_rollback() {
   local prev=$1 prev_release=$2 dump=$3 rc
-  section "RESTORE the database from $dump"
-  if stop_processes && restore_database "$dump" && verify_restore; then
-    log "RESTORED: the database is back to what it was before the migrations."
+  if database_settled; then
+    section "the database needs no restore (nothing was migrated, or its restore was verified already)"
   else
-    log "RESTORE FAILED: the database may not be in the state it was dumped in."
-    report_recovery "The database could not be put back. Nothing was started: the old code must not run on a database in an unknown state." "$dump"
-    record_history restore-failed
-    return "$EXIT_ROLLBACK_FAILED"
+    section "RESTORE the database from $dump"
+    if stop_processes && restore_database "$dump" && verify_restore && mark_database_settled; then
+      log "RESTORED: the database is back to what it was before the migrations."
+    else
+      log "RESTORE FAILED: the database may not be in the state it was dumped in."
+      report_recovery "The database could not be put back. Nothing was started: the old code must not run on a database in an unknown state." "$dump"
+      record_history restore-failed
+      return "$EXIT_ROLLBACK_FAILED"
+    fi
   fi
   rollback "$prev" "$prev_release"
   rc=$?
   case $rc in
     "$EXIT_ROLLED_BACK") close_recovery ;;
     "$EXIT_ROLLBACK_FAILED")
-      report_recovery "The database was restored, but the code rollback failed. The app is not serving a half state of the database." "$dump" ;;
+      report_recovery "The database is as it was before the migrations, but the code rollback failed. The app is not serving a half state of the database." "$dump" ;;
   esac
   return "$rc"
 }
 
-# The pause: stop, back up, migrate, switch, start, health check.
+# The pause: open the recovery, stop, back up, migrate, switch, start, health check.
 offline_window() {
   local prev=$1 prev_release=$2 dump="$DEPLOY_HOME/backups/$NAME/$RUN_ID.dump"
 
   section "migrations are pending: pausing $NAME"
+  if ! open_recovery "$prev" "$prev_release"; then
+    log "FAILED: the recovery could not be opened. Nothing was stopped; the database was not touched."
+    rm -f "$DEPLOY_HOME/state/$NAME.recovery"
+    abandon_release "$prev" "the pause could not begin" pause-failed
+    return
+  fi
   if ! stop_processes; then
     log "FAILED: could not stop every process. The database was not touched."
-    rollback "$prev" "$prev_release"
+    offline_restore_and_rollback "$prev" "$prev_release" "$dump"
     return
   fi
 
@@ -489,12 +531,12 @@ offline_window() {
   if ! dump_database "$dump"; then
     log "FAILED: the backup failed. The database was not touched."
     rm -f "$dump"
-    rollback "$prev" "$prev_release"
+    offline_restore_and_rollback "$prev" "$prev_release" "$dump"
     return
   fi
-  if ! save_recovery_state "$prev" "$prev_release" "$dump"; then
-    log "FAILED: the recovery state could not be saved. The database was not touched."
-    rollback "$prev" "$prev_release"
+  if ! record_backup "$dump"; then
+    log "FAILED: the backup could not be recorded. The database was not touched."
+    offline_restore_and_rollback "$prev" "$prev_release" "$dump"
     return
   fi
   prune_dumps "$(basename "$dump")"
@@ -536,13 +578,19 @@ offline_release() {
 # as a failure in the pause, from the state saved when the dump was taken.
 job_recover() {
   local head open live
-  section "RECOVER run $RUN_ID: restore the backup, then put the previous code back"
+  section "RECOVER run $RUN_ID: restore the backup unless the database is settled, then put the previous code back"
   # Everything is checked before a process is stopped; any problem leaves the app as it is.
   open=$(cat "$DEPLOY_HOME/state/$NAME.recovery" 2>/dev/null)
   [ "$open" = "$RUN_ID" ] || { refuse "run $RUN_ID has no open recovery (open: ${open:-none}); it succeeded, was recovered already, or a newer release superseded it"; return; }
   load_recovery_state || { refuse "the recovery state of run $RUN_ID is missing or incomplete"; return; }
-  [[ $DB_FINGERPRINT =~ ^[0-9a-f]{64}$ ]] && [[ $REC_PREV =~ ^[0-9a-f]{40}$ ]] &&
-    [ "${#REC_DATABASE[@]}" -eq 4 ] || { refuse "the recovery state of run $RUN_ID is not well formed"; return; }
+  [[ $REC_PREV =~ ^[0-9a-f]{40}$ ]] || { refuse "the recovery state of run $RUN_ID is not well formed"; return; }
+  if database_settled; then
+    log "the database needs no restore (nothing was migrated, or its restore was verified already): only the code goes back"
+    REC_DUMP="(no restore needed)"
+  else
+    [[ $DB_FINGERPRINT =~ ^[0-9a-f]{64}$ ]] && [ "${#REC_DATABASE[@]}" -eq 4 ] ||
+      { refuse "the recovery state of run $RUN_ID is not well formed"; return; }
+  fi
   head=$(git -C "$REC_PREV_RELEASE" rev-parse HEAD 2>/dev/null) && [ "$head" = "$REC_PREV" ] ||
     { refuse "the previous release $REC_PREV_RELEASE is missing or not on ${REC_PREV:0:12}"; return; }
   live=$(current_release) || { refuse "$REMOTE_PATH is not a link to a release"; return; }
@@ -550,13 +598,15 @@ job_recover() {
     refuse "$REMOTE_PATH points at $live, not at run $RUN_ID's release or the one before it; a later deploy happened, so this backup is out of date"
     return
   fi
-  [ -f "$REC_DUMP" ] || { refuse "the backup $REC_DUMP does not exist"; return; }
-  pg_restore -l "$REC_DUMP" >/dev/null || { refuse "pg_restore cannot read the backup $REC_DUMP"; return; }
-  load_database_url || { refuse "DATABASE_URL could not be used (see above)"; return; }
-  if [ "${REC_DATABASE[0]}" != "$DB_HOST" ] || [ "${REC_DATABASE[1]}" != "$DB_PORT" ] ||
-    [ "${REC_DATABASE[2]}" != "$DB_NAME" ] || [ "${REC_DATABASE[3]}" != "$DB_USER" ]; then
-    refuse "DATABASE_URL now names $DB_USER@$DB_HOST:$DB_PORT/$DB_NAME, not the database that was backed up (${REC_DATABASE[3]}@${REC_DATABASE[0]}:${REC_DATABASE[1]}/${REC_DATABASE[2]})"
-    return
+  if ! database_settled; then
+    [ -f "$REC_DUMP" ] || { refuse "the backup $REC_DUMP does not exist"; return; }
+    pg_restore -l "$REC_DUMP" >/dev/null || { refuse "pg_restore cannot read the backup $REC_DUMP"; return; }
+    load_database_url || { refuse "DATABASE_URL could not be used (see above)"; return; }
+    if [ "${REC_DATABASE[0]}" != "$DB_HOST" ] || [ "${REC_DATABASE[1]}" != "$DB_PORT" ] ||
+      [ "${REC_DATABASE[2]}" != "$DB_NAME" ] || [ "${REC_DATABASE[3]}" != "$DB_USER" ]; then
+      refuse "DATABASE_URL now names $DB_USER@$DB_HOST:$DB_PORT/$DB_NAME, not the database that was backed up (${REC_DATABASE[3]}@${REC_DATABASE[0]}:${REC_DATABASE[1]}/${REC_DATABASE[2]})"
+      return
+    fi
   fi
   offline_restore_and_rollback "$REC_PREV" "$REC_PREV_RELEASE" "$REC_DUMP"
 }
